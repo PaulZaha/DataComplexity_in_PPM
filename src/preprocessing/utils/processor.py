@@ -56,9 +56,8 @@ class LogsDataProcessor:
         df["time:timestamp"] = df["time:timestamp"].str.replace("/", "-")
         df["time:timestamp"] = pd.to_datetime(
                                                 df["time:timestamp"],
-                                                format="mixed",  # let pandas handle multiple datetime formats
-                                                dayfirst=True,   # or False depending on your data
-                                                utc=True         # optional: keeps consistent timezone handling
+                                                format="ISO8601",
+                                                utc=True
                                             ).dt.strftime("%Y-%m-%d %H:%M:%S")
         if sort_temporally:
             df.sort_values(by = ["time:timestamp"], inplace = True)
