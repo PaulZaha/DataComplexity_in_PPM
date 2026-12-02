@@ -81,7 +81,7 @@ def load_and_split_data(dataset_name):
             vocab_size, num_output)
 
 
-def _artifact_paths(dataset_name, model_name, fraction, suffix="", sample_number=None):
+def _artifact_paths(dataset_name, model_name, fraction, suffix=""):
     result_dir = f"./results/{dataset_name}"
     target_dir = result_dir
     if "__tmpw" in suffix:
@@ -153,6 +153,8 @@ def _load_completed_runs_from_artifacts(
             output_suffix=output_suffix,
         )
     ]
+    if "sample" in results_df.columns and results_df["sample"].notna().any():
+        return set()
     results_df = results_df.loc[results_df["train_validation_gap"].notna()]
     if results_df.empty:
         return set()
@@ -175,7 +177,6 @@ def _is_training_combination_completed(
     fraction,
     output_suffix,
     run_number,
-    sample_number=1,
 ):
     paths = _artifact_paths(
         dataset_name=dataset_name,
@@ -191,7 +192,7 @@ def _is_training_combination_completed(
         fraction=fraction,
         output_suffix=output_suffix,
     )
-    required_run_count = int(run_number) * int(sample_number)
+    required_run_count = int(run_number)
     required_runs = set(range(1, required_run_count + 1))
 
     return required_runs.issubset(completed_runs), completed_runs
@@ -247,7 +248,6 @@ def _plot_loss_from_history(
     ax.legend(fontsize="small", ncol=2)
     parameter_lines = [
         f"runs={int(parameters.get('run_number', 0))}",
-        f"samples={int(parameters.get('sample_number', 1))}",
         f"batch={int(parameters.get('batch_size', 0))}",
         f"lr={float(parameters.get('learning_rate', 0.0))}",
         f"epochs={int(parameters.get('epochs', 0))}",
@@ -274,11 +274,6 @@ def _plot_loss_from_history(
 def _merge_partial_results(dataset_name, model_name, fraction, suffixes, parameters):
     result_parts = []
     history_parts = []
-    sample_number = int(parameters.get("sample_number", 1))
-
-    def _with_sample_suffix(path, sample_idx):
-        root, ext = os.path.splitext(path)
-        return f"{root}_sample_{int(sample_idx)}{ext}"
 
     def _fallback_worker_paths(worker_suffix):
         # Some worker runs write into results root (src/train.py), not .tmp_parallel.
@@ -300,7 +295,6 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
             model_name,
             fraction,
             suffix=suffix,
-            sample_number=sample_number,
         )
         fallback_paths = _fallback_worker_paths(suffix)
 
@@ -338,7 +332,6 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
         model_name,
         fraction,
         suffix=base_suffix,
-        sample_number=sample_number,
     )
     if os.path.exists(base_paths["results"]):
         all_results = pd.read_csv(base_paths["results"])
@@ -356,65 +349,6 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
     all_results.to_csv(base_paths["results"], index=False)
     merged_history.to_csv(base_paths["history"], index=False)
 
-    if "sample" in merged_results.columns and "sample" in merged_history.columns:
-        sample_ids = (
-            merged_results["sample"]
-            .dropna()
-            .astype(int)
-            .sort_values()
-            .unique()
-            .tolist()
-        )
-        for sample_idx in sample_ids:
-            sample_history_path = _with_sample_suffix(base_paths["history"], sample_idx)
-
-            merged_history[
-                merged_history["sample"].astype(int) == int(sample_idx)
-            ].sort_values(["run", "epoch"]).to_csv(sample_history_path, index=False)
-
-    if "sample" in merged_results.columns:
-        sample_ids = (
-            merged_results["sample"]
-            .dropna()
-            .astype(int)
-            .sort_values()
-            .unique()
-            .tolist()
-        )
-
-        for sample_idx in sample_ids:
-            for split_key in ["split_train", "split_val", "split_test"]:
-                sample_split_target = _with_sample_suffix(
-                    base_paths[split_key],
-                    sample_idx,
-                )
-
-                for suffix in suffixes:
-                    worker_paths = _artifact_paths(
-                        dataset_name,
-                        model_name,
-                        fraction,
-                        suffix=suffix,
-                        sample_number=sample_number,
-                    )
-                    fallback_paths = _fallback_worker_paths(suffix)
-                    worker_split_path = _with_sample_suffix(
-                        worker_paths[split_key],
-                        sample_idx,
-                    )
-                    fallback_split_path = _with_sample_suffix(
-                        fallback_paths[split_key],
-                        sample_idx,
-                    )
-                    split_path = (
-                        worker_split_path
-                        if os.path.exists(worker_split_path)
-                        else fallback_split_path
-                    )
-                    if os.path.exists(split_path):
-                        shutil.copyfile(split_path, sample_split_target)
-                        break
-
     for split_key in ["split_train", "split_val", "split_test"]:
         for suffix in suffixes:
             worker_paths = _artifact_paths(
@@ -422,7 +356,6 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
                 model_name,
                 fraction,
                 suffix=suffix,
-                sample_number=sample_number,
             )
             fallback_paths = _fallback_worker_paths(suffix)
             split_path = worker_paths[split_key] if os.path.exists(worker_paths[split_key]) else fallback_paths[split_key]
@@ -446,7 +379,6 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
             model_name,
             fraction,
             suffix=suffix,
-            sample_number=sample_number,
         )
         fallback_paths = _fallback_worker_paths(suffix)
         for key in ["results", "history", "loss", "split_train", "split_val", "split_test"]:
@@ -497,10 +429,9 @@ def _train_parallel_by_gpu(dataset_name, fraction, model_name, parameters):
     parallel_gpus = int(parameters.get("parallel_gpus", 1))
     gpu_ids = parameters.get("gpu_ids", list(range(parallel_gpus)))
     run_number = int(parameters.get("run_number", 30))
-    sample_number = int(parameters.get("sample_number", 1))
-    total_run_positions = run_number * sample_number
+    total_runs = run_number
 
-    worker_count = min(parallel_gpus, len(gpu_ids), total_run_positions)
+    worker_count = min(parallel_gpus, len(gpu_ids), total_runs)
     if worker_count <= 1:
         print("Parallel workers disabled; running single-process training.")
         from src.train import train_and_evaluate
@@ -526,12 +457,11 @@ def _train_parallel_by_gpu(dataset_name, fraction, model_name, parameters):
     if not os.path.exists(tmp_dir):
         os.makedirs(tmp_dir)
     print(
-        f"Launching {worker_count} workers for {total_run_positions} run positions "
-        f"({sample_number} samples x {run_number} runs) "
+        f"Launching {worker_count} workers for {total_runs} runs "
         f"on GPUs {selected_gpu_ids}"
     )
 
-    run_splits = _split_runs(total_run_positions, worker_count)
+    run_splits = _split_runs(total_runs, worker_count)
     jobs = []
     worker_suffixes = []
     base_output_suffix = str(parameters.get("output_suffix", ""))
@@ -544,9 +474,6 @@ def _train_parallel_by_gpu(dataset_name, fraction, model_name, parameters):
         worker_params = dict(parameters)
         worker_params["run_number"] = run_count
         worker_params["run_start"] = run_start
-        worker_params["run_number_per_sample"] = run_number
-        worker_params["sample_number"] = sample_number
-        worker_params["total_run_positions"] = total_run_positions
         worker_params["output_suffix"] = worker_suffix
         worker_params["parallel_gpus"] = 1
         jobs.append({
@@ -597,8 +524,6 @@ def main():
         parameters = combination["parameters"]
         output_suffix = parameters.get("output_suffix", "")
         run_number = int(parameters.get("run_number", 30))
-        sample_number = int(parameters.get("sample_number", 1))
-        total_run_positions = run_number * sample_number
 
         # Preprocess dataset only once per unique dataset
         if dataset_name not in datasets_seen:
@@ -615,7 +540,7 @@ def main():
         print(f"Training: {dataset_name} | Frac: {fraction} |"
               f" Model: {model_name} |"
               f" MaxTraceLen: {max_trace_length} |"
-              f" Samples: {sample_number} | Runs/Sample: {run_number}")
+              f" Runs: {run_number}")
         print(f"{'='*60}")
 
         is_completed, completed_runs = _is_training_combination_completed(
@@ -624,13 +549,12 @@ def main():
             fraction=fraction,
             output_suffix=output_suffix,
             run_number=run_number,
-            sample_number=sample_number,
         )
         if is_completed:
             print(
                 "Skipping training combination because results already exist "
                 "for all requested run positions "
-                f"(1..{total_run_positions})."
+                f"(1..{run_number})."
             )
             continue
 
@@ -648,6 +572,11 @@ def main():
             model_name=model_name,
             parameters=parameters,
         )
+
+    print("\nTraining and evaluating the meta-model...")
+    from meta_model.evaluation_dataset_complexity import run_meta_model_pipeline
+
+    run_meta_model_pipeline(results_csv=GLOBAL_RESULTS_CSV)
 
 
 if __name__ == "__main__":

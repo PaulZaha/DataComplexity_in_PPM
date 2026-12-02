@@ -188,6 +188,18 @@ def _load_existing_artifacts(
                 output_suffix=output_suffix,
             )
         ].copy()
+        if (
+            "sample" in existing_results_df.columns
+            and existing_results_df["sample"].notna().any()
+        ):
+            existing_results_df = pd.DataFrame(columns=[
+                "dataset", "model", "fraction", "output_suffix", "run", "accuracy",
+                "precision", "recall", "fscore", "train_loss", "val_loss",
+                "train_validation_gap", "best_epoch", "model_parameters",
+            ])
+            existing_history_df = pd.DataFrame(
+                columns=["run", "epoch", "train_loss", "val_loss"]
+            )
         if "run" not in existing_results_df.columns:
             # Backward compatibility: old files had implicit run ordering.
             existing_results_df = existing_results_df.copy()
@@ -313,8 +325,7 @@ def _save_artifacts(results_df, history_df, results_csv, history_csv, loss_plot,
     ax.set_title(title)
     ax.legend(fontsize="small", ncol=2)
     parameter_lines = [
-        f"runs={int(parameters.get('run_number_per_sample', parameters.get('run_number', 0)))}",
-        f"samples={int(parameters.get('sample_number', 1))}",
+        f"runs={int(parameters.get('run_number', 0))}",
         f"batch={int(parameters.get('batch_size', 0))}",
         f"lr={float(parameters.get('learning_rate', 0.0))}",
         f"epochs={int(parameters.get('epochs', 0))}",
@@ -344,26 +355,10 @@ def _save_split_csvs(split_frames: dict, split_csv_paths: dict):
         split_df.to_csv(split_csv_paths[split_name], index=False)
 
 
-def _with_sample_suffix(path: str, sample_idx: int):
-    root, ext = os.path.splitext(path)
-    return f"{root}_sample_{int(sample_idx)}{ext}"
-
-
 def _compute_fraction_seed(dataset_name: str, fraction: float, seed_base: int):
     dataset_component = sum(ord(ch) for ch in dataset_name)
     fraction_component = int(round(fraction * 1_000_000))
     return seed_base + dataset_component + fraction_component
-
-
-def _sample_seed_from_fraction_seed(fraction_seed: int, sample_idx: int):
-    # Keep large deterministic stride to avoid overlap between sample seeds.
-    return int(fraction_seed + (int(sample_idx) - 1) * 100_000)
-
-
-def _resolve_sample_and_run(global_run_idx: int, runs_per_sample: int):
-    sample_idx = ((int(global_run_idx) - 1) // int(runs_per_sample)) + 1
-    run_in_sample = ((int(global_run_idx) - 1) % int(runs_per_sample)) + 1
-    return sample_idx, run_in_sample
 
 
 def _truncate_prefix(prefix: str, max_trace_length: int):
@@ -592,16 +587,6 @@ def train_and_evaluate(
     # Extract parameters
     assigned_run_positions = int(parameters.get("run_number", 30))
     run_start = int(parameters.get("run_start", 0))
-    runs_per_sample = int(
-        parameters.get("run_number_per_sample", assigned_run_positions)
-    )
-    sample_number = int(parameters.get("sample_number", 1))
-    total_run_positions = int(
-        parameters.get(
-            "total_run_positions",
-            runs_per_sample * sample_number,
-        )
-    )
     batch_size = int(parameters.get("batch_size", 8))
     learning_rate = float(parameters.get("learning_rate", 0.001))
     epochs = int(parameters.get("epochs", 25))
@@ -688,12 +673,6 @@ def train_and_evaluate(
         f"Starting/resuming {len(remaining_runs)} runs: "
         f"{remaining_runs}"
     )
-    print(
-        "Run layout: "
-        f"samples={sample_number}, "
-        f"runs_per_sample={runs_per_sample}, "
-        f"total_positions={total_run_positions}"
-    )
     print(f"Using fixed fraction seed: {fraction_seed}")
     if max_trace_length > 0:
         print(f"Using max_trace_length={max_trace_length} (left truncation)")
@@ -703,70 +682,39 @@ def train_and_evaluate(
     else:
         print("Using entropy sampling='full' (no entropy filtering)")
 
-    sample_cache = {}
+    filtered_splits, selected_case_ids = _apply_case_selection_to_splits(
+        train_df=train_df,
+        val_df=val_df,
+        test_df=test_df,
+        fraction=fraction,
+        max_trace_length=max_trace_length,
+        entropy_sampling=entropy_sampling,
+        fraction_seed=fraction_seed,
+    )
+    sampled_train_df = filtered_splits["train"]
+    sampled_val_df = filtered_splits["val"]
+    sampled_test_df = filtered_splits["test"]
+
+    print(
+        "Applied consistent case filtering across splits: "
+        f"train={len(selected_case_ids['train'])} cases, "
+        f"val={len(selected_case_ids['val'])} cases, "
+        f"test={len(selected_case_ids['test'])} cases"
+    )
+    _print_split_entropy_stats("train", sampled_train_df, max_trace_length)
+    _print_split_entropy_stats("val", sampled_val_df, max_trace_length)
+    _print_split_entropy_stats("test", sampled_test_df, max_trace_length)
+
+    if sampled_train_df.empty:
+        raise ValueError(
+            "Filtered training split is empty. Increase fraction or relax filters."
+        )
+    _save_split_csvs(filtered_splits, split_csv_paths)
 
     for i, global_run_idx in enumerate(remaining_runs, start=1):
-        sample_idx, run_in_sample = _resolve_sample_and_run(
-            global_run_idx,
-            runs_per_sample=runs_per_sample,
-        )
         print(
-            f"\nRun {global_run_idx} ({i}/{len(remaining_runs)} remaining) | "
-            f"sample {sample_idx}/{sample_number}, "
-            f"run {run_in_sample}/{runs_per_sample}"
+            f"\nRun {global_run_idx} ({i}/{len(remaining_runs)} remaining)"
         )
-
-        if sample_idx not in sample_cache:
-            sample_fraction_seed = _sample_seed_from_fraction_seed(
-                fraction_seed=fraction_seed,
-                sample_idx=sample_idx,
-            )
-            filtered_splits, selected_case_ids = _apply_case_selection_to_splits(
-                train_df=train_df,
-                val_df=val_df,
-                test_df=test_df,
-                fraction=fraction,
-                max_trace_length=max_trace_length,
-                entropy_sampling=entropy_sampling,
-                fraction_seed=sample_fraction_seed,
-            )
-
-            sampled_train_df = filtered_splits["train"]
-            sampled_val_df = filtered_splits["val"]
-            sampled_test_df = filtered_splits["test"]
-
-            print(
-                "Applied consistent case filtering across splits: "
-                f"train={len(selected_case_ids['train'])} cases, "
-                f"val={len(selected_case_ids['val'])} cases, "
-                f"test={len(selected_case_ids['test'])} cases"
-            )
-            _print_split_entropy_stats("train", sampled_train_df, max_trace_length)
-            _print_split_entropy_stats("val", sampled_val_df, max_trace_length)
-            _print_split_entropy_stats("test", sampled_test_df, max_trace_length)
-
-            _save_split_csvs(filtered_splits, split_csv_paths)
-            if sample_number > 1:
-                sample_split_csv_paths = {
-                    split_name: _with_sample_suffix(path, sample_idx)
-                    for split_name, path in split_csv_paths.items()
-                }
-                _save_split_csvs(filtered_splits, sample_split_csv_paths)
-
-            if sampled_train_df.empty:
-                raise ValueError(
-                    "Filtered training split is empty. Increase fraction or relax filters."
-                )
-
-            sample_cache[sample_idx] = {
-                "train_df": sampled_train_df,
-                "val_df": sampled_val_df,
-                "test_df": sampled_test_df,
-            }
-
-        sampled_train_df = sample_cache[sample_idx]["train_df"]
-        sampled_val_df = sample_cache[sample_idx]["val_df"]
-        sampled_test_df = sample_cache[sample_idx]["test_df"]
 
         max_case_length = _get_max_case_length(
             sampled_train_df["prefix"].values
@@ -925,10 +873,10 @@ def train_and_evaluate(
             "dataset": dataset_name,
             "model": model_name,
             "fraction": float(fraction),
+            "max_trace_length": max_trace_length,
+            "entropy_sampling": entropy_sampling,
             "output_suffix": output_suffix,
             "run": global_run_idx,
-            "sample": sample_idx,
-            "run_in_sample": run_in_sample,
             "accuracy": accuracy,
             "precision": precision,
             "recall": recall,
@@ -962,8 +910,6 @@ def train_and_evaluate(
         ):
             run_history_rows.append({
                 "run": global_run_idx,
-                "sample": sample_idx,
-                "run_in_sample": run_in_sample,
                 "epoch": epoch,
                 "train_loss": tl,
                 "val_loss": vl,
@@ -984,19 +930,6 @@ def train_and_evaluate(
             fraction=fraction,
             parameters=parameters,
         )
-
-        if (
-            sample_number > 1
-            and "sample" in results_df.columns
-            and "sample" in history_df.columns
-        ):
-            sample_history_csv = _with_sample_suffix(history_csv, sample_idx)
-            sample_history_df = (
-                history_df[history_df["sample"] == sample_idx]
-                .sort_values(["run", "epoch"])
-                .reset_index(drop=True)
-            )
-            sample_history_df.to_csv(sample_history_csv, index=False)
 
     print(f"\nResults saved to {results_csv}")
 

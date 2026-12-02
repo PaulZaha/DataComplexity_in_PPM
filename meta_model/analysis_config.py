@@ -41,6 +41,7 @@ CONFIG = {
 }
 
 TARGET_COLUMN = "train_validation_gap"
+META_EVALUATION_DATASET = "bpi12"
 
 DATASETS = ['trafficfine', 'bpi17', 'sepsis', 'bpi12', 'hospitalbilling']
 
@@ -71,7 +72,6 @@ COLS_FOR_PCA = [
 ]
 
 LOGARITHMIC_FEATURES = True
-EVALUATION_OF_META_MODEL = True
 
 
 MODEL_NAME_MAP = {

@@ -1,7 +1,6 @@
 {
     "parameter": {
         "run_number": 1,
-        "sample_number": 10,
         "parallel_gpus": 3,
         "gpu_ids": [0],
         "batch_size": 32,
