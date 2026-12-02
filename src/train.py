@@ -18,6 +18,7 @@ from sklearn.utils.class_weight import compute_class_weight
 from src.models.processtransformer.models import transformer
 
 SEED = 42
+GLOBAL_RESULTS_CSV = "./results/results.csv"
 
 random.seed(SEED)
 np.random.seed(SEED)
@@ -142,15 +143,51 @@ def _get_effective_global_batch_size(batch_size: int, gpu_count: int):
     return effective
 
 
-def _load_existing_artifacts(results_csv: str, history_csv: str):
+def _result_configuration_mask(
+    results_df: pd.DataFrame,
+    dataset_name: str,
+    model_name: str,
+    fraction: float,
+    output_suffix: str,
+):
+    required_columns = {"dataset", "model", "fraction", "output_suffix"}
+    if not required_columns.issubset(results_df.columns):
+        return pd.Series(False, index=results_df.index)
+
+    return (
+        results_df["dataset"].astype(str).eq(str(dataset_name))
+        & results_df["model"].astype(str).eq(str(model_name))
+        & pd.to_numeric(results_df["fraction"], errors="coerce").eq(float(fraction))
+        & results_df["output_suffix"].fillna("").astype(str).eq(str(output_suffix))
+    )
+
+
+def _load_existing_artifacts(
+    results_csv: str,
+    history_csv: str,
+    dataset_name: str,
+    model_name: str,
+    fraction: float,
+    output_suffix: str,
+):
     existing_results_df = pd.DataFrame(columns=[
-        "run", "accuracy", "precision", "recall", "fscore", "train_loss", "val_loss",
-        "model_parameters"
+        "dataset", "model", "fraction", "output_suffix", "run", "accuracy",
+        "precision", "recall", "fscore", "train_loss", "val_loss",
+        "train_validation_gap", "best_epoch", "model_parameters"
     ])
     existing_history_df = pd.DataFrame(columns=["run", "epoch", "train_loss", "val_loss"])
 
     if os.path.exists(results_csv):
         existing_results_df = pd.read_csv(results_csv)
+        existing_results_df = existing_results_df.loc[
+            _result_configuration_mask(
+                existing_results_df,
+                dataset_name=dataset_name,
+                model_name=model_name,
+                fraction=fraction,
+                output_suffix=output_suffix,
+            )
+        ].copy()
         if "run" not in existing_results_df.columns:
             # Backward compatibility: old files had implicit run ordering.
             existing_results_df = existing_results_df.copy()
@@ -175,6 +212,12 @@ def _load_existing_artifacts(results_csv: str, history_csv: str):
 def _get_completed_runs(results_df: pd.DataFrame, history_df: pd.DataFrame):
     if results_df.empty:
         return set()
+    if "train_validation_gap" not in results_df.columns:
+        return set()
+
+    results_df = results_df.loc[results_df["train_validation_gap"].notna()]
+    if results_df.empty:
+        return set()
 
     result_runs = set(results_df["run"].astype(int).tolist())
     if history_df.empty:
@@ -184,11 +227,48 @@ def _get_completed_runs(results_df: pd.DataFrame, history_df: pd.DataFrame):
     return result_runs.intersection(history_runs)
 
 
+def _best_validation_epoch_metrics(
+    train_losses: list[float],
+    validation_losses: list[float],
+    run_idx: int,
+) -> tuple[int, float, float, float]:
+    comparable_epochs = min(len(train_losses), len(validation_losses))
+    validation_values = np.asarray(validation_losses[:comparable_epochs], dtype=float)
+    finite_epochs = np.flatnonzero(np.isfinite(validation_values))
+    if not finite_epochs.size:
+        raise ValueError(
+            f"Run {run_idx} has no finite validation loss; "
+            "cannot calculate train-validation gap."
+        )
+
+    best_epoch = int(finite_epochs[np.argmin(validation_values[finite_epochs])])
+    train_loss = float(train_losses[best_epoch])
+    val_loss = float(validation_losses[best_epoch])
+    if not np.isfinite(train_loss):
+        raise ValueError(
+            f"Run {run_idx} has a non-finite training loss at "
+            "the best validation epoch."
+        )
+    return best_epoch + 1, train_loss, val_loss, val_loss - train_loss
+
+
 def _save_artifacts(results_df, history_df, results_csv, history_csv, loss_plot,
                     dataset_name, model_name, fraction, parameters):
     results_df = results_df.sort_values("run").reset_index(drop=True)
     history_df = history_df.sort_values(["run", "epoch"]).reset_index(drop=True)
 
+    if results_csv == GLOBAL_RESULTS_CSV:
+        if os.path.exists(results_csv):
+            all_results_df = pd.read_csv(results_csv)
+            existing_combination = _result_configuration_mask(
+                all_results_df,
+                dataset_name=dataset_name,
+                model_name=model_name,
+                fraction=fraction,
+                output_suffix=str(parameters.get("output_suffix", "")),
+            )
+            all_results_df = all_results_df.loc[~existing_combination]
+            results_df = pd.concat([all_results_df, results_df], ignore_index=True)
     results_df.to_csv(results_csv, index=False)
     history_df.to_csv(history_csv, index=False)
 
@@ -553,6 +633,8 @@ def train_and_evaluate(
 
     results_csv = (
         f"{result_dir}/results{model_label}{frac_label}{output_suffix}.csv"
+        if "__tmpw" in output_suffix
+        else GLOBAL_RESULTS_CSV
     )
     history_csv = (
         f"{result_dir}/history{model_label}{frac_label}{output_suffix}.csv"
@@ -575,7 +657,14 @@ def train_and_evaluate(
             ),
         }
 
-    results_df, history_df = _load_existing_artifacts(results_csv, history_csv)
+    results_df, history_df = _load_existing_artifacts(
+        results_csv=results_csv,
+        history_csv=history_csv,
+        dataset_name=dataset_name,
+        model_name=model_name,
+        fraction=fraction,
+        output_suffix=output_suffix,
+    )
     completed_runs = _get_completed_runs(results_df, history_df)
     transformer_variant = _get_transformer_variant_config(model_name)
     model_parameter_count = None
@@ -833,6 +922,10 @@ def train_and_evaluate(
         print(f"F-score run {global_run_idx}: {fscore:.4f}")
 
         run_result = {
+            "dataset": dataset_name,
+            "model": model_name,
+            "fraction": float(fraction),
+            "output_suffix": output_suffix,
             "run": global_run_idx,
             "sample": sample_idx,
             "run_in_sample": run_in_sample,
@@ -843,17 +936,18 @@ def train_and_evaluate(
         }
 
         history_train_loss = history.history.get("loss", [])
-        history_val_loss = history.history.get("val_loss")
-        if history_val_loss:
-            best_epoch = int(np.argmin(history_val_loss))
-            run_result["train_loss"] = history_train_loss[best_epoch]
-            run_result["val_loss"] = history_val_loss[best_epoch]
-        else:
-            best_epoch = int(np.argmin(history_train_loss)) if history_train_loss else 0
-            run_result["train_loss"] = (
-                history_train_loss[best_epoch] if history_train_loss else np.nan
+        history_val_loss = history.history.get("val_loss") or []
+        best_epoch, best_train_loss, best_val_loss, train_validation_gap = (
+            _best_validation_epoch_metrics(
+                train_losses=history_train_loss,
+                validation_losses=history_val_loss,
+                run_idx=global_run_idx,
             )
-            run_result["val_loss"] = np.nan
+        )
+        run_result["train_loss"] = best_train_loss
+        run_result["val_loss"] = best_val_loss
+        run_result["train_validation_gap"] = train_validation_gap
+        run_result["best_epoch"] = best_epoch
         run_result["model_parameters"] = current_parameter_count
 
         results_df = results_df[results_df["run"] != global_run_idx]
@@ -896,496 +990,15 @@ def train_and_evaluate(
             and "sample" in results_df.columns
             and "sample" in history_df.columns
         ):
-            sample_results_csv = _with_sample_suffix(results_csv, sample_idx)
             sample_history_csv = _with_sample_suffix(history_csv, sample_idx)
-            sample_results_df = (
-                results_df[results_df["sample"] == sample_idx]
-                .sort_values("run")
-                .reset_index(drop=True)
-            )
             sample_history_df = (
                 history_df[history_df["sample"] == sample_idx]
                 .sort_values(["run", "epoch"])
                 .reset_index(drop=True)
             )
-            sample_results_df.to_csv(sample_results_csv, index=False)
             sample_history_df.to_csv(sample_history_csv, index=False)
 
-    print(f"\nResults saved to {result_dir}/")
-
-
-def train_and_evaluate_pretraining(
-        train_df: pd.DataFrame,
-        val_df: pd.DataFrame,
-        test_df: pd.DataFrame,
-        x_word_dict: dict,
-        y_word_dict: dict,
-        vocab_size: int,
-        num_output: int,
-        dataset_name: str,
-        fraction: float,
-        model_name: str,
-        parameters: dict,
-):
-    """
-    Train and evaluate with a fixed two-stage schedule per run:
-    1) first half of epochs on high-entropy sampled data,
-    2) remaining epochs on random sampled data.
-    """
-    strategy, strategy_gpu_count = _build_distribution_strategy(max_gpus=3)
-    if strategy_gpu_count < 3:
-        print(f"Requested up to 3 GPUs, available: {strategy_gpu_count}")
-
-    assigned_run_positions = int(parameters.get("run_number", 30))
-    run_start = int(parameters.get("run_start", 0))
-    runs_per_sample = int(
-        parameters.get("run_number_per_sample", assigned_run_positions)
-    )
-    sample_number = int(parameters.get("sample_number", 1))
-    total_run_positions = int(
-        parameters.get(
-            "total_run_positions",
-            runs_per_sample * sample_number,
-        )
-    )
-    batch_size = int(parameters.get("batch_size", 8))
-    learning_rate = float(parameters.get("learning_rate", 0.001))
-    epochs = int(parameters.get("epochs", 25))
-    dropout_rate = float(parameters.get("dropout_rate", 0.1))
-    output_suffix = str(parameters.get("output_suffix", ""))
-    max_trace_length = int(parameters.get("max_trace_length", 0) or 0)
-    fraction_seed_base = int(parameters.get("fraction_seed_base", SEED))
-
-    # Fixed schedule requested by user: first half high entropy, then random/full.
-    high_entropy_epochs = epochs // 2
-    random_epochs = epochs - high_entropy_epochs
-    if high_entropy_epochs == 0:
-        high_entropy_epochs = 1
-        random_epochs = max(0, epochs - high_entropy_epochs)
-
-    fraction_seed = _compute_fraction_seed(
-        dataset_name=dataset_name,
-        fraction=fraction,
-        seed_base=fraction_seed_base,
-    )
-    effective_batch_size = _get_effective_global_batch_size(
-        batch_size=batch_size,
-        gpu_count=strategy_gpu_count,
-    )
-
-    result_dir = f"./results/{dataset_name}"
-    if "__tmpw" in output_suffix:
-        result_dir = f"{result_dir}/.tmp_parallel"
-    if not os.path.exists(result_dir):
-        os.makedirs(result_dir)
-
-    frac_label = f"_frac{fraction:.5f}" if fraction < 1.0 else ""
-    model_label = f"_{model_name}"
-    results_csv = f"{result_dir}/results{model_label}{frac_label}{output_suffix}.csv"
-    history_csv = f"{result_dir}/history{model_label}{frac_label}{output_suffix}.csv"
-    loss_plot = f"{result_dir}/loss{model_label}{frac_label}{output_suffix}.png"
-    split_csv_paths = {
-            "train": (
-                f"{result_dir}/split_train{model_label}{frac_label}"
-                f"{output_suffix}.csv"
-            ),
-            "val": (
-                f"{result_dir}/split_val{model_label}{frac_label}"
-                f"{output_suffix}.csv"
-            ),
-            "test": (
-                f"{result_dir}/split_test{model_label}{frac_label}"
-                f"{output_suffix}.csv"
-            ),
-        }
-
-    results_df, history_df = _load_existing_artifacts(results_csv, history_csv)
-    completed_runs = _get_completed_runs(results_df, history_df)
-    transformer_variant = _get_transformer_variant_config(model_name)
-    model_parameter_count = None
-
-    run_ids = list(
-        range(run_start + 1, run_start + assigned_run_positions + 1)
-    )
-    existing_in_target = sorted([r for r in completed_runs if r in run_ids])
-    if existing_in_target:
-        print(
-            f"Found {len(existing_in_target)} completed runs in artifacts: "
-            f"{existing_in_target}"
-        )
-
-    remaining_runs = [r for r in run_ids if r not in completed_runs]
-    if not remaining_runs:
-        print("All requested runs are already completed. Nothing to do.")
-        return
-
-    print(
-        f"Starting/resuming {len(remaining_runs)} pretraining runs: "
-        f"{remaining_runs}"
-    )
-    print(
-        "Run layout: "
-        f"samples={sample_number}, "
-        f"runs_per_sample={runs_per_sample}, "
-        f"total_positions={total_run_positions}"
-    )
-    print(f"Using fixed fraction seed: {fraction_seed}")
-    print(
-        "Using staged schedule: "
-        f"high-entropy epochs={high_entropy_epochs}, "
-        f"random epochs={random_epochs}"
-    )
-    if max_trace_length > 0:
-        print(f"Using max_trace_length={max_trace_length} (left truncation)")
-
-    sample_cache = {}
-
-    def _tokenize_splits(split_frames, max_case_length_local):
-        train_x, train_y = _prepare_data_next_activity(
-            split_frames["train"],
-            x_word_dict,
-            y_word_dict,
-            max_case_length_local,
-            max_trace_length=max_trace_length,
-        )
-        val_x, val_y = _prepare_data_next_activity(
-            split_frames["val"],
-            x_word_dict,
-            y_word_dict,
-            max_case_length_local,
-            max_trace_length=max_trace_length,
-        )
-        test_x, test_y = _prepare_data_next_activity(
-            split_frames["test"],
-            x_word_dict,
-            y_word_dict,
-            max_case_length_local,
-            max_trace_length=max_trace_length,
-        )
-        return train_x, train_y, val_x, val_y, test_x, test_y
-
-    def _phase_fit(
-        model,
-        train_token_x,
-        train_token_y,
-        val_token_x,
-        val_token_y,
-        run_seed,
-        phase_epochs,
-    ):
-        if phase_epochs <= 0:
-            return {"loss": [], "val_loss": []}
-
-        classes = np.unique(train_token_y)
-        class_weights = compute_class_weight(
-            "balanced", classes=classes, y=train_token_y
-        )
-        class_weight_dict = dict(zip(classes.astype(int), class_weights))
-        train_sample_weights = np.array(
-            [class_weight_dict[int(c)] for c in train_token_y],
-            dtype=np.float32,
-        )
-
-        train_dataset = tf.data.Dataset.from_tensor_slices(
-            (train_token_x, train_token_y, train_sample_weights)
-        ).shuffle(
-            len(train_token_y), seed=run_seed, reshuffle_each_iteration=True
-        ).batch(
-            effective_batch_size, drop_remainder=False
-        ).prefetch(
-            tf.data.AUTOTUNE
-        )
-
-        has_validation = len(val_token_y) > 0
-        monitor_metric = "val_loss" if has_validation else "loss"
-        callbacks = [
-            tf.keras.callbacks.EarlyStopping(
-                monitor=monitor_metric,
-                patience=max(3, min(20, phase_epochs // 2)),
-                min_delta=0.005,
-                restore_best_weights=True,
-            ),
-            tf.keras.callbacks.ReduceLROnPlateau(
-                monitor=monitor_metric,
-                factor=0.5,
-                patience=max(2, min(10, phase_epochs // 3 if phase_epochs > 2 else 2)),
-                min_lr=1e-6,
-            ),
-        ]
-
-        fit_kwargs = {
-            "x": train_dataset,
-            "epochs": phase_epochs,
-            "verbose": 2,
-            "callbacks": callbacks,
-        }
-        if has_validation:
-            val_dataset = tf.data.Dataset.from_tensor_slices(
-                (val_token_x, val_token_y)
-            ).batch(
-                effective_batch_size, drop_remainder=False
-            ).prefetch(
-                tf.data.AUTOTUNE
-            )
-            fit_kwargs["validation_data"] = val_dataset
-
-        history = model.fit(**fit_kwargs)
-        return {
-            "loss": history.history.get("loss", []),
-            "val_loss": history.history.get("val_loss", []),
-        }
-
-    for i, global_run_idx in enumerate(remaining_runs, start=1):
-        sample_idx, run_in_sample = _resolve_sample_and_run(
-            global_run_idx,
-            runs_per_sample=runs_per_sample,
-        )
-        print(
-            f"\nPretrain run {global_run_idx} ({i}/{len(remaining_runs)} remaining) | "
-            f"sample {sample_idx}/{sample_number}, "
-            f"run {run_in_sample}/{runs_per_sample}"
-        )
-
-        if sample_idx not in sample_cache:
-            sample_fraction_seed = _sample_seed_from_fraction_seed(
-                fraction_seed=fraction_seed,
-                sample_idx=sample_idx,
-            )
-            filtered_high, selected_high = _apply_case_selection_to_splits(
-                train_df=train_df,
-                val_df=val_df,
-                test_df=test_df,
-                fraction=fraction,
-                max_trace_length=max_trace_length,
-                entropy_sampling="high",
-                fraction_seed=sample_fraction_seed,
-            )
-
-            filtered_random, selected_random = _apply_case_selection_to_splits(
-                train_df=train_df,
-                val_df=val_df,
-                test_df=test_df,
-                fraction=fraction,
-                max_trace_length=max_trace_length,
-                entropy_sampling="full",
-                fraction_seed=sample_fraction_seed + 50_000,
-            )
-
-            print(
-                "Stage 1 (high entropy) case filtering: "
-                f"train={len(selected_high['train'])}, "
-                f"val={len(selected_high['val'])}, "
-                f"test={len(selected_high['test'])}"
-            )
-            print(
-                "Stage 2 (random) case filtering: "
-                f"train={len(selected_random['train'])}, "
-                f"val={len(selected_random['val'])}, "
-                f"test={len(selected_random['test'])}"
-            )
-
-            _print_split_entropy_stats(
-                "train high",
-                filtered_high["train"],
-                max_trace_length,
-            )
-            _print_split_entropy_stats(
-                "train random",
-                filtered_random["train"],
-                max_trace_length,
-            )
-
-            # Persist random split as canonical split artifact for pretraining runs.
-            _save_split_csvs(filtered_random, split_csv_paths)
-            if sample_number > 1:
-                sample_split_csv_paths = {
-                    split_name: _with_sample_suffix(path, sample_idx)
-                    for split_name, path in split_csv_paths.items()
-                }
-                _save_split_csvs(filtered_random, sample_split_csv_paths)
-
-            if filtered_high["train"].empty:
-                raise ValueError(
-                    "High-entropy training split is empty. Increase fraction."
-                )
-            if filtered_random["train"].empty:
-                raise ValueError(
-                    "Random training split is empty. Increase fraction."
-                )
-
-            sample_cache[sample_idx] = {
-                "filtered_high": filtered_high,
-                "filtered_random": filtered_random,
-            }
-
-        filtered_high = sample_cache[sample_idx]["filtered_high"]
-        filtered_random = sample_cache[sample_idx]["filtered_random"]
-
-        max_case_length = max(
-            _get_max_case_length(filtered_high["train"]["prefix"].values),
-            _get_max_case_length(filtered_random["train"]["prefix"].values),
-        )
-        if max_trace_length > 0:
-            max_case_length = min(max_case_length, max_trace_length)
-
-        (high_train_x, high_train_y,
-         high_val_x, high_val_y,
-         _high_test_x, _high_test_y) = _tokenize_splits(filtered_high, max_case_length)
-
-        (rand_train_x, rand_train_y,
-         rand_val_x, rand_val_y,
-         rand_test_x, rand_test_y) = _tokenize_splits(filtered_random, max_case_length)
-
-        if len(high_train_y) == 0 or len(rand_train_y) == 0:
-            raise ValueError("One of the staged training token sets is empty.")
-
-        run_seed = SEED + global_run_idx * 100
-        random.seed(run_seed)
-        np.random.seed(run_seed)
-        tf.random.set_seed(run_seed)
-
-        with strategy.scope():
-            transformer_model = transformer.get_next_activity_model(
-                max_case_length=max_case_length,
-                vocab_size=vocab_size,
-                output_dim=num_output,
-                embed_dim=transformer_variant["embed_dim"],
-                num_heads=transformer_variant["num_heads"],
-                ff_dim=transformer_variant["ff_dim"],
-                dropout_rate=dropout_rate,
-            )
-
-            transformer_model.compile(
-                optimizer=tf.keras.optimizers.Adam(
-                    learning_rate, clipnorm=1.0
-                ),
-                loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True),
-                metrics=[tf.keras.metrics.SparseCategoricalAccuracy()],
-            )
-
-        current_parameter_count = int(transformer_model.count_params())
-        if model_parameter_count is None:
-            model_parameter_count = current_parameter_count
-            print(
-                "Using transformer variant "
-                f"'{transformer_variant['variant']}' with {model_parameter_count} "
-                "trainable+non-trainable parameters"
-            )
-
-        high_history = _phase_fit(
-            model=transformer_model,
-            train_token_x=high_train_x,
-            train_token_y=high_train_y,
-            val_token_x=high_val_x,
-            val_token_y=high_val_y,
-            run_seed=run_seed,
-            phase_epochs=high_entropy_epochs,
-        )
-
-        random_history = _phase_fit(
-            model=transformer_model,
-            train_token_x=rand_train_x,
-            train_token_y=rand_train_y,
-            val_token_x=rand_val_x,
-            val_token_y=rand_val_y,
-            run_seed=run_seed + 1,
-            phase_epochs=random_epochs,
-        )
-
-        train_history_combined = list(high_history["loss"]) + list(random_history["loss"])
-        val_history_high = high_history.get("val_loss") or [np.nan] * len(high_history["loss"])
-        val_history_random = random_history.get("val_loss") or [np.nan] * len(random_history["loss"])
-        val_history_combined = list(val_history_high) + list(val_history_random)
-
-        test_dataset = tf.data.Dataset.from_tensor_slices(rand_test_x).batch(
-            effective_batch_size,
-            drop_remainder=False,
-        )
-        logits = transformer_model.predict(test_dataset, verbose=0)
-        y_pred = np.argmax(logits, axis=1)
-        accuracy = metrics.accuracy_score(rand_test_y, y_pred)
-        precision, recall, fscore, _ = metrics.precision_recall_fscore_support(
-            rand_test_y, y_pred, average="weighted"
-        )
-
-        print(f"Accuracy run {global_run_idx}: {accuracy:.4f}")
-        print(f"Precision run {global_run_idx}: {precision:.4f}")
-        print(f"Recall run {global_run_idx}: {recall:.4f}")
-        print(f"F-score run {global_run_idx}: {fscore:.4f}")
-
-        run_result = {
-            "run": global_run_idx,
-            "sample": sample_idx,
-            "run_in_sample": run_in_sample,
-            "accuracy": accuracy,
-            "precision": precision,
-            "recall": recall,
-            "fscore": fscore,
-            "model_parameters": current_parameter_count,
-        }
-
-        if val_history_combined and not all(pd.isna(v) for v in val_history_combined):
-            best_epoch = int(np.nanargmin(np.array(val_history_combined, dtype=float)))
-            run_result["train_loss"] = train_history_combined[best_epoch]
-            run_result["val_loss"] = val_history_combined[best_epoch]
-        else:
-            best_epoch = int(np.argmin(np.array(train_history_combined, dtype=float)))
-            run_result["train_loss"] = train_history_combined[best_epoch]
-            run_result["val_loss"] = np.nan
-
-        results_df = results_df[results_df["run"] != global_run_idx]
-        results_df = pd.concat([results_df, pd.DataFrame([run_result])], ignore_index=True)
-
-        run_history_rows = []
-        for epoch, (tl, vl) in enumerate(
-            zip(train_history_combined, val_history_combined),
-            start=1,
-        ):
-            run_history_rows.append({
-                "run": global_run_idx,
-                "sample": sample_idx,
-                "run_in_sample": run_in_sample,
-                "epoch": epoch,
-                "train_loss": tl,
-                "val_loss": vl,
-            })
-
-        history_df = history_df[history_df["run"] != global_run_idx]
-        history_df = pd.concat([history_df, pd.DataFrame(run_history_rows)], ignore_index=True)
-
-        _save_artifacts(
-            results_df=results_df,
-            history_df=history_df,
-            results_csv=results_csv,
-            history_csv=history_csv,
-            loss_plot=loss_plot,
-            dataset_name=dataset_name,
-            model_name=model_name,
-            fraction=fraction,
-            parameters=parameters,
-        )
-
-        if (
-            sample_number > 1
-            and "sample" in results_df.columns
-            and "sample" in history_df.columns
-        ):
-            sample_results_csv = _with_sample_suffix(results_csv, sample_idx)
-            sample_history_csv = _with_sample_suffix(history_csv, sample_idx)
-            sample_results_df = (
-                results_df[results_df["sample"] == sample_idx]
-                .sort_values("run")
-                .reset_index(drop=True)
-            )
-            sample_history_df = (
-                history_df[history_df["sample"] == sample_idx]
-                .sort_values(["run", "epoch"])
-                .reset_index(drop=True)
-            )
-            sample_results_df.to_csv(sample_results_csv, index=False)
-            sample_history_df.to_csv(sample_history_csv, index=False)
-
-    print(f"\nPretraining results saved to {result_dir}/")
+    print(f"\nResults saved to {results_csv}")
 
 
 def _get_max_case_length(prefix_series):

@@ -19,7 +19,8 @@ from analysis_config import (
     COLS_FOR_PCA,
     BASE_INFORMATION_COLUMNS,
     EVALUATION_OF_META_MODEL,
-    LOGARITHMIC_FEATURES
+    LOGARITHMIC_FEATURES,
+    TARGET_COLUMN,
 )
 
 
@@ -42,18 +43,22 @@ def concat_filename(
             f"{name_part_entropy}_mtl_{max_trace_length}.csv")
 
 
-def _load_norm_scores(gen_gap_csv_path: str, model_type: str) -> pd.DataFrame:
-    df_gen_gaps = pd.read_csv(gen_gap_csv_path, sep=';', usecols=['filename', 'norm_score'])
+def _load_gap_targets(gen_gap_csv_path: str, model_type: str) -> pd.DataFrame:
+    df_targets = pd.read_csv(
+        gen_gap_csv_path,
+        sep=';',
+        usecols=['filename', TARGET_COLUMN],
+    )
 
     regex_pattern = r'^([^_]+)_frac([\d.]+)_mtl(\d+)(?:_(\w+))?(?:\.csv)'
-    extracted = df_gen_gaps['filename'].str.extract(regex_pattern)
+    extracted = df_targets['filename'].str.extract(regex_pattern)
     extracted.columns = ['model_type', 'fraction', 'max_trace_len', 'entropy_type']
 
     extracted['fraction'] = pd.to_numeric(extracted['fraction'])
     extracted['entropy_type'] = extracted['entropy_type'].fillna('random')
 
-    scores = pd.concat([extracted, df_gen_gaps['norm_score']], axis=1)
-    return scores[scores['model_type'] == model_type].copy()
+    targets = pd.concat([extracted, df_targets[TARGET_COLUMN]], axis=1)
+    return targets[targets['model_type'] == model_type].copy()
 
 
 def read_only_train_data(
@@ -69,8 +74,11 @@ def read_only_train_data(
     model_folder_name = MODEL_NAME_MAP.get(model_type, model_type)
     base_train = script_path / f"Analysis_Results_{dataset.upper()}_Train_Splits" / model_folder_name
 
-    scores_filtered = _load_norm_scores(f"gen_gaps_and_norm_{dataset}.csv", model_type)
-    scores_filtered.to_csv('norm_score_filtered.csv')  # debug snapshot, kept from the original
+    gap_targets = _load_gap_targets(
+        f"gen_gaps_and_targets_{dataset}.csv",
+        model_type,
+    )
+    gap_targets.to_csv('gap_target_filtered.csv')
 
     df_train_list = []
 
@@ -84,16 +92,18 @@ def read_only_train_data(
                 df_train_list.append(temp_train)
 
     df_train = pd.concat(df_train_list, ignore_index=True)
-    df_train.to_csv('training_data_for_xgboost_regressor_without_norm_score.csv')  # debug snapshot, kept from the original
+    df_train.to_csv('training_data_for_xgboost_regressor_without_gap_target.csv')
 
     df_train = pd.merge(
         df_train,
-        scores_filtered[['fraction', 'max_trace_len', 'entropy_type', 'norm_score']],
+        gap_targets[
+            ['fraction', 'max_trace_len', 'entropy_type', TARGET_COLUMN]
+        ],
         on=['fraction', 'max_trace_len', 'entropy_type'],
         how='left',
     )
     df_train = df_train.drop(columns=['max_trace_len', 'entropy_type'])
-    df_train.to_csv('training_data_for_xgboost_regressor.csv')  
+    df_train.to_csv('training_data_for_xgboost_regressor.csv')
     return df_train
 
 
@@ -140,8 +150,8 @@ def run_xgb_regressor(
     if model_type == '':
         model_type = 'All_Models'
 
-    X = df.drop(columns=['norm_score'])
-    y = df['norm_score']
+    X = df.drop(columns=[TARGET_COLUMN])
+    y = df[TARGET_COLUMN]
     if cols_to_drop:
         X = X.drop(columns=cols_to_drop)
 
@@ -257,7 +267,7 @@ def evaluate_dataset(dataset, xgb_model_json):
     df_eval = build_feature_dataset(datasets=[dataset], models=MODEL_TYPES_EVALUATION)
     df_eval.to_csv('training_data_complete_eval.csv', index=False)
 
-    target_column = "norm_score"
+    target_column = TARGET_COLUMN
     X_eval = df_eval.drop(columns=META_MODEL_COLS_TO_DROP + [target_column], errors="ignore")
     y_eval = df_eval[target_column]
 

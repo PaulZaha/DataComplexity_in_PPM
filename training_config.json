@@ -19,7 +19,7 @@
         {
             "dataset": "bpi12",
             "fractions": [
-                0.1
+                0.001
             ],
             "max_trace_lengths": [
                 0
@@ -28,6 +28,42 @@
                 "transformer"
             ]
 
+        },
+        {
+            "dataset": "bpi17",
+            "fractions": [
+                0.001
+            ],
+            "max_trace_lengths": [
+                0
+            ],
+            "models": [
+                "transformer"
+            ]
+        },
+        {
+            "dataset": "hospitalbilling",
+            "fractions": [
+                0.001
+            ],
+            "max_trace_lengths": [
+                0
+            ],
+            "models": [
+                "transformer"
+            ]
+        },
+        {
+            "dataset": "sepsis",
+            "fractions": [
+                0.001
+            ],
+            "max_trace_lengths": [
+                0
+            ],
+            "models": [
+                "transformer"
+            ]
         }
     ]
 

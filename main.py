@@ -1,17 +1,18 @@
 import json
-import math
 import multiprocessing as mp
 import os
 import shutil
 
 import pandas as pd
-import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from src.preprocessing.preprocessing import preprocess
 from src.preprocessing.utils.constants import Task
+
+GLOBAL_RESULTS_CSV = "./results/results.csv"
+
 
 def read_config():
     """Load configuration from training_config.json."""
@@ -25,9 +26,6 @@ def read_config():
         dataset_name = run["dataset"]
         fractions = run.get("fractions", [1.0])
         model_names = run.get("models", ["transformer"])
-        entropy_options = run.get("entropy", ["full"])
-        if not entropy_options:
-            entropy_options = ["full"]
         max_trace_lengths = run.get(
             "max_trace_lengths",
             [base_parameters.get("max_trace_length", 0)],
@@ -91,29 +89,46 @@ def _artifact_paths(dataset_name, model_name, fraction, suffix="", sample_number
     frac_label = f"_frac{fraction:.5f}" if fraction < 1.0 else ""
     model_label = f"_{model_name}"
     return {
-        "results": f"{target_dir}/results{model_label}{frac_label}{suffix}.csv",
+        "results": (
+            f"{target_dir}/results{model_label}{frac_label}{suffix}.csv"
+            if "__tmpw" in suffix
+            else GLOBAL_RESULTS_CSV
+        ),
         "history": f"{target_dir}/history{model_label}{frac_label}{suffix}.csv",
         "loss": f"{target_dir}/loss{model_label}{frac_label}{suffix}.png",
         "split_train": f"{target_dir}/split_train{model_label}{frac_label}{suffix}.csv",
         "split_val": f"{target_dir}/split_val{model_label}{frac_label}{suffix}.csv",
         "split_test": f"{target_dir}/split_test{model_label}{frac_label}{suffix}.csv",
-        "analysis": f"{target_dir}/analysis{model_label}{frac_label}{suffix}.json",
-        "trace_dist": (
-            f"{target_dir}/trace_length_distribution"
-            f"{model_label}{frac_label}{suffix}.png"
-        ),
-        "variant_dist": (
-            f"{target_dir}/trace_variant_distribution"
-            f"{model_label}{frac_label}{suffix}.png"
-        ),
-        "entropy_dist": (
-            f"{target_dir}/trace_entropy_distribution"
-            f"{model_label}{frac_label}{suffix}.png"
-        ),
     }
 
 
-def _load_completed_runs_from_artifacts(results_csv, history_csv):
+def _result_configuration_mask(
+    results_df,
+    dataset_name,
+    model_name,
+    fraction,
+    output_suffix,
+):
+    required_columns = {"dataset", "model", "fraction", "output_suffix"}
+    if not required_columns.issubset(results_df.columns):
+        return pd.Series(False, index=results_df.index)
+
+    return (
+        results_df["dataset"].astype(str).eq(str(dataset_name))
+        & results_df["model"].astype(str).eq(str(model_name))
+        & pd.to_numeric(results_df["fraction"], errors="coerce").eq(float(fraction))
+        & results_df["output_suffix"].fillna("").astype(str).eq(str(output_suffix))
+    )
+
+
+def _load_completed_runs_from_artifacts(
+    results_csv,
+    history_csv,
+    dataset_name,
+    model_name,
+    fraction,
+    output_suffix,
+):
     if not os.path.exists(results_csv) or not os.path.exists(history_csv):
         return set()
 
@@ -125,6 +140,21 @@ def _load_completed_runs_from_artifacts(results_csv, history_csv):
         return set()
 
     if results_df.empty or history_df.empty:
+        return set()
+
+    if "train_validation_gap" not in results_df.columns:
+        return set()
+    results_df = results_df.loc[
+        _result_configuration_mask(
+            results_df,
+            dataset_name=dataset_name,
+            model_name=model_name,
+            fraction=fraction,
+            output_suffix=output_suffix,
+        )
+    ]
+    results_df = results_df.loc[results_df["train_validation_gap"].notna()]
+    if results_df.empty:
         return set()
 
     if "run" not in results_df.columns:
@@ -156,233 +186,15 @@ def _is_training_combination_completed(
     completed_runs = _load_completed_runs_from_artifacts(
         results_csv=paths["results"],
         history_csv=paths["history"],
+        dataset_name=dataset_name,
+        model_name=model_name,
+        fraction=fraction,
+        output_suffix=output_suffix,
     )
     required_run_count = int(run_number) * int(sample_number)
     required_runs = set(range(1, required_run_count + 1))
 
     return required_runs.issubset(completed_runs), completed_runs
-
-
-def _compute_fraction_seed(dataset_name, fraction, seed_base):
-    dataset_component = sum(ord(ch) for ch in dataset_name)
-    fraction_component = int(round(fraction * 1_000_000))
-    return int(seed_base) + dataset_component + fraction_component
-
-
-def _truncate_prefix(prefix, max_trace_length):
-    if max_trace_length <= 0:
-        return prefix
-    tokens = prefix.split()
-    if len(tokens) <= max_trace_length:
-        return prefix
-    return " ".join(tokens[-max_trace_length:])
-
-
-
-
-
-def _compute_case_trace_variants(sampled_train_df, max_trace_length):
-    case_trace_series = sampled_train_df.groupby("case_id")["prefix"].agg(
-        lambda s: max(s, key=lambda x: len(str(x).split()))
-    )
-    case_trace_series = case_trace_series.apply(
-        lambda p: _truncate_prefix(str(p), max_trace_length)
-    )
-    return case_trace_series
-
-
-def _compute_trace_entropy(trace):
-    tokens = str(trace).split()
-    if not tokens:
-        return 0.0
-    counts = pd.Series(tokens).value_counts()
-    probs = counts / counts.sum()
-    return float(-sum(p * math.log2(p) for p in probs if p > 0))
-
-
-def _sample_training_df_with_strategy(
-    train_df,
-    fraction,
-    seed,
-    max_trace_length
-):
-    case_trace_series = _compute_case_trace_variants(
-        train_df,
-        max_trace_length=max_trace_length,
-    )
-    if case_trace_series.empty:
-        return train_df.iloc[0:0].copy()
-
-    all_case_ids = list(case_trace_series.index)
-    total_case_count = len(all_case_ids)
-    if fraction >= 1.0:
-        target_size = total_case_count
-    else:
-        target_size = max(1, int(round(total_case_count * fraction)))
-        target_size = min(target_size, total_case_count)
-
-
-    selected_case_ids = pd.Series(list(all_case_ids)).sample(
-            n=min(target_size, len(all_case_ids)),
-            random_state=seed,
-        )
-
-    selected_case_ids = list(selected_case_ids)
-    if len(selected_case_ids) < target_size:
-        remaining_ids = [cid for cid in all_case_ids if cid not in set(selected_case_ids)]
-        fill_ids = pd.Series(remaining_ids).sample(
-            n=min(target_size - len(selected_case_ids), len(remaining_ids)),
-            random_state=seed + 2,
-        ) if remaining_ids else []
-        selected_case_ids.extend(list(fill_ids))
-
-    return train_df[train_df["case_id"].isin(selected_case_ids)].copy()
-
-
-def _save_pretraining_analysis(
-    dataset_name,
-    model_name,
-    fraction,
-    max_trace_length,
-    output_suffix,
-    train_df,
-    parameters,
-):
-    result_dir = f"./results/{dataset_name}"
-    if not os.path.exists(result_dir):
-        os.makedirs(result_dir)
-
-    seed_base = int(parameters.get("fraction_seed_base", 42))
-    fraction_seed = _compute_fraction_seed(dataset_name, fraction, seed_base)
-
-    sampled_train_df = _sample_training_df_with_strategy(
-        train_df=train_df,
-        fraction=fraction,
-        seed=fraction_seed,
-        max_trace_length=max_trace_length
-    )
-
-    case_trace_series = _compute_case_trace_variants(
-        sampled_train_df,
-        max_trace_length=max_trace_length,
-    )
-    trace_lengths = case_trace_series.apply(lambda x: len(str(x).split()))
-    variant_counts = case_trace_series.value_counts()
-    case_entropy_series = case_trace_series.apply(_compute_trace_entropy)
-
-    if variant_counts.empty:
-        variant_entropy = 0.0
-    else:
-        probs = (variant_counts / variant_counts.sum()).tolist()
-        variant_entropy = -sum(p * math.log2(p) for p in probs if p > 0)
-
-    paths = _artifact_paths(
-        dataset_name=dataset_name,
-        model_name=model_name,
-        fraction=fraction,
-        suffix=output_suffix,
-    )
-
-    fig, ax = plt.subplots(figsize=(10, 6))
-    if not trace_lengths.empty:
-        bins = min(40, max(1, int(trace_lengths.max())))
-        ax.hist(trace_lengths, bins=bins, edgecolor="black", alpha=0.8)
-    ax.set_xlabel("Trace Length")
-    ax.set_ylabel("Count")
-    ax.set_title(
-        "Trace Length Distribution "
-        f"- {dataset_name} ({model_name}, fraction={fraction}, mtl={max_trace_length})"
-    )
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(paths["trace_dist"], dpi=150)
-    plt.close(fig)
-
-    # Plot variant distribution (top 20 for readability).
-    fig, ax = plt.subplots(figsize=(12, 6))
-    top_variants = variant_counts.head(20)
-    if not top_variants.empty:
-        labels = [f"v{i+1}" for i in range(len(top_variants))]
-        ax.bar(labels, top_variants.values, edgecolor="black", alpha=0.8)
-    ax.set_xlabel("Trace Variant (Top 20)")
-    ax.set_ylabel("Count")
-    ax.set_title(
-        "Trace Variant Distribution "
-        f"- {dataset_name} ({model_name}, fraction={fraction}, mtl={max_trace_length})"
-    )
-    ax.grid(True, axis="y", alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(paths["variant_dist"], dpi=150)
-    plt.close(fig)
-
-    # Plot entropy distribution across case traces.
-    fig, ax = plt.subplots(figsize=(10, 6))
-    if not case_entropy_series.empty:
-        bins = min(20, max(5, int(math.sqrt(len(case_entropy_series)))))
-        ax.hist(case_entropy_series, bins=bins, edgecolor="black", alpha=0.8)
-    ax.set_xlabel("Trace Entropy")
-    ax.set_ylabel("Count")
-    ax.set_title(
-        "Trace Entropy Distribution "
-        f"- {dataset_name} ({model_name}, fraction={fraction}, mtl={max_trace_length})"
-    )
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(paths["entropy_dist"], dpi=150)
-    plt.close(fig)
-
-    entropy_histogram = {}
-    if not case_entropy_series.empty:
-        hist_counts, hist_edges = np.histogram(case_entropy_series.values, bins=10)
-        for idx, count in enumerate(hist_counts):
-            left = float(hist_edges[idx])
-            right = float(hist_edges[idx + 1])
-            entropy_histogram[f"[{left:.4f}, {right:.4f})"] = int(count)
-
-    analysis_payload = {
-        "dataset": dataset_name,
-        "model": model_name,
-        "fraction": fraction,
-        "max_trace_length": int(max_trace_length),
-        "fraction_seed": int(fraction_seed),
-        "num_training_samples": int(len(sampled_train_df)),
-        "num_cases": int(sampled_train_df["case_id"].nunique()),
-        "average_trace_length": float(trace_lengths.mean()) if not trace_lengths.empty else 0.0,
-        "num_unique_trace_variants": int(case_trace_series.nunique()),
-        "number_of_unique_variants": int(case_trace_series.nunique()),
-        "trace_variant_distribution": {
-            str(variant): int(count)
-            for variant, count in variant_counts.items()
-        },
-        "trace_entropy": float(variant_entropy),
-        "mean_trace_entropy": (
-            float(case_entropy_series.mean()) if not case_entropy_series.empty else 0.0
-        ),
-        "trace_entropy_distribution": entropy_histogram,
-        "trace_entropy_quantiles": {
-            "q10": float(case_entropy_series.quantile(0.10)) if not case_entropy_series.empty else 0.0,
-            "q25": float(case_entropy_series.quantile(0.25)) if not case_entropy_series.empty else 0.0,
-            "q50": float(case_entropy_series.quantile(0.50)) if not case_entropy_series.empty else 0.0,
-            "q75": float(case_entropy_series.quantile(0.75)) if not case_entropy_series.empty else 0.0,
-            "q90": float(case_entropy_series.quantile(0.90)) if not case_entropy_series.empty else 0.0,
-        },
-        "trace_length_distribution_plot": paths["trace_dist"],
-        "trace_variant_distribution_plot": paths["variant_dist"],
-        "trace_entropy_distribution_plot": paths["entropy_dist"],
-    }
-
-    with open(paths["analysis"], "w") as f:
-        json.dump(analysis_payload, f, indent=2)
-
-    print("Saved pre-training analysis:")
-    print(f"  - {paths['analysis']}")
-    print(f"  - {paths['trace_dist']}")
-    print(f"  - {paths['variant_dist']}")
-    print(f"  - {paths['entropy_dist']}")
-    print(
-        "  - mean trace entropy: "
-        f"{analysis_payload['mean_trace_entropy']:.4f}"
-    )
 
 
 def _plot_loss_from_history(
@@ -509,6 +321,9 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
         .sort_values("run")
         .drop_duplicates(subset=["run"], keep="last")
     )
+    merged_results["output_suffix"] = (
+        suffixes[0].split("__tmpw")[0] if suffixes else ""
+    )
 
     merged_history = pd.concat(history_parts, ignore_index=True)
     merged_history = (
@@ -525,7 +340,20 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
         suffix=base_suffix,
         sample_number=sample_number,
     )
-    merged_results.to_csv(base_paths["results"], index=False)
+    if os.path.exists(base_paths["results"]):
+        all_results = pd.read_csv(base_paths["results"])
+        existing_combination = _result_configuration_mask(
+            all_results,
+            dataset_name=dataset_name,
+            model_name=model_name,
+            fraction=fraction,
+            output_suffix=base_suffix,
+        )
+        all_results = all_results.loc[~existing_combination]
+        all_results = pd.concat([all_results, merged_results], ignore_index=True)
+    else:
+        all_results = merged_results
+    all_results.to_csv(base_paths["results"], index=False)
     merged_history.to_csv(base_paths["history"], index=False)
 
     if "sample" in merged_results.columns and "sample" in merged_history.columns:
@@ -538,12 +366,7 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
             .tolist()
         )
         for sample_idx in sample_ids:
-            sample_results_path = _with_sample_suffix(base_paths["results"], sample_idx)
             sample_history_path = _with_sample_suffix(base_paths["history"], sample_idx)
-
-            merged_results[
-                merged_results["sample"].astype(int) == int(sample_idx)
-            ].sort_values("run").to_csv(sample_results_path, index=False)
 
             merged_history[
                 merged_history["sample"].astype(int) == int(sample_idx)
@@ -819,16 +642,6 @@ def main():
 
         print(f"\nLoading data for {dataset_name}...")
         train_df, _, _, _, _, _, _ = load_and_split_data(dataset_name)
-        _save_pretraining_analysis(
-            dataset_name=dataset_name,
-            model_name=model_name,
-            fraction=fraction,
-            max_trace_length=max_trace_length,
-            output_suffix=output_suffix,
-            train_df=train_df,
-            parameters=parameters,
-        )
-
         _train_parallel_by_gpu(
             dataset_name=dataset_name,
             fraction=fraction,

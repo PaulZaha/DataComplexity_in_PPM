@@ -1,7 +1,6 @@
 
 
 CONFIG = {
-    'metric': ["Standardized_Underfitting", "Standardized_Overfitting", "F1_Score"],
     'splits': ['train', 'test', 'val'],
     'models': ['transformer',
                'transformersmall',
@@ -41,7 +40,7 @@ CONFIG = {
                                       'sample_6', 'sample_7', 'sample_8', 'sample_9', 'sample_10']}
 }
 
-METRIC = "Standardized_Overfitting" #"Standardized_Overfitting"
+TARGET_COLUMN = "train_validation_gap"
 
 DATASETS = ['trafficfine', 'bpi17', 'sepsis', 'bpi12', 'hospitalbilling']
 

@@ -1,6 +1,6 @@
 # Data Complexity Analysis
 
-This project analyzes dataset complexity, generates normalized generalization scores, and trains a meta-model to predict those scores.
+This project analyzes dataset complexity and trains a meta-model to predict the signed train-validation gap at the best validation epoch.
 
 ## Required Folder Structure
 
@@ -61,7 +61,7 @@ python3 dataset_complexity_analysis.py
 
 This reads the sampled datasets and model result files and creates the analysis CSV files under the `Analysis_Results_<Dataset>_<Split>_Splits` folders.
 
-### 2. Generate normalized generalization scores
+### 2. Generate train-validation-gap targets
 
 ```bash
 python3 gen_gap_vector.py
@@ -70,14 +70,14 @@ python3 gen_gap_vector.py
 This creates:
 
 ```text
-gen_gaps_and_norm_bpi12.csv
-gen_gaps_and_norm_bpi17.csv
-gen_gaps_and_norm_hospitalbilling.csv
-gen_gaps_and_norm_sepsis.csv
-gen_gaps_and_norm_trafficfine.csv
+gen_gaps_and_targets_bpi12.csv
+gen_gaps_and_targets_bpi17.csv
+gen_gaps_and_targets_hospitalbilling.csv
+gen_gaps_and_targets_sepsis.csv
+gen_gaps_and_targets_trafficfine.csv
 ```
 
-The selected metric is controlled by `METRIC` in `gen_gap_vector.py`.
+For each run, the target is `validation_loss - train_loss` at the epoch with that run's minimum validation loss. Runs in the same configuration are averaged into one target. The gap remains signed: positive values mean validation loss is higher than training loss; negative values mean it is lower.
 
 ### 3. Train and evaluate the meta-model
 
@@ -86,20 +86,6 @@ python3 evaluation_dataset_complexity.py
 ```
 
 This builds the complete training dataframe, trains the XGBoost meta-model, saves the model and SHAP outputs, and evaluates it on the configured evaluation dataset.
-
-## Dependency Note
-
-`global_min_val_loss_and_avg_epoch1.py` does not need to be executed separately as part of the pipeline.
-
-It is required by `gen_gap_vector.py` when:
-
-```python
-METRIC = "Standardized_Underfitting"
-```
-
-In that mode, `gen_gap_vector.py` calls `save_min_local_val_losses_per_dataset()` from the helper to obtain the local minimum validation losses used to calculate the scaled underfitting scores.
-
-For metrics such as `Standardized_Overfitting` or `F1-Score`, this helper is not needed by the active calculation. The import can then be removed from `gen_gap_vector.py` if those modes are used exclusively.
 
 ## Configuration
 
