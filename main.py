@@ -173,7 +173,7 @@ def _artifact_directory(combination):
     return os.path.join(
         "results",
         combination["dataset"],
-        ".config_runs",
+        "config_runs",
         _configuration_key(combination),
     )
 
