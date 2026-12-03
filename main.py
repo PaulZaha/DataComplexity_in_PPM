@@ -15,6 +15,7 @@ from src.preprocessing.preprocessing import (
 from src.preprocessing.utils.constants import Task
 
 GLOBAL_RESULTS_CSV = "./results/results.csv"
+LEGACY_DEFAULT_EPOCHS = 100
 REMOVED_RESULT_COLUMNS = [
     "output_suffix",
     "run",
@@ -196,13 +197,11 @@ def _result_configuration_mask(results, combination):
         "model",
         "learning_rate",
         "batch_size",
-        "epochs",
-        "gpu_setup",
     }
     if not required_columns.issubset(results.columns):
         return pd.Series(False, index=results.index)
 
-    return (
+    matches = (
         results["dataset"].astype(str).eq(combination["dataset"])
         & results["model"].astype(str).eq(combination["model"])
         & pd.to_numeric(results["learning_rate"], errors="coerce").eq(
@@ -211,19 +210,26 @@ def _result_configuration_mask(results, combination):
         & pd.to_numeric(results["batch_size"], errors="coerce").eq(
             combination["batch_size"]
         )
-        & pd.to_numeric(results["epochs"], errors="coerce").eq(
+    )
+    if "epochs" in results.columns:
+        matches &= pd.to_numeric(results["epochs"], errors="coerce").eq(
             combination["epochs"]
         )
-        & results["gpu_setup"].astype(str).eq(combination["gpu_setup"])
-    )
+    elif combination["epochs"] != LEGACY_DEFAULT_EPOCHS:
+        return pd.Series(False, index=results.index)
+
+    if "gpu_setup" in results.columns:
+        matches &= results["gpu_setup"].astype(str).eq(combination["gpu_setup"])
+    elif combination["gpu_setup"] != "automatic":
+        return pd.Series(False, index=results.index)
+    return matches
 
 
 def _is_configuration_completed(combination):
     results = _read_results()
-    if results.empty or not REQUIRED_RESULT_COLUMNS.issubset(results.columns):
+    if results.empty:
         return False
-    matching = results.loc[_result_configuration_mask(results, combination)]
-    return not matching.dropna(subset=list(REQUIRED_RESULT_COLUMNS)).empty
+    return _result_configuration_mask(results, combination).any()
 
 
 def _merge_worker_result(combination):
@@ -450,20 +456,23 @@ def main():
     datasets = list(dict.fromkeys(item["dataset"] for item in combinations))
     print(f"Discovered XES event logs: {datasets}")
 
-    for dataset in datasets:
+    pending = []
+    for combination in combinations:
+        if _is_configuration_completed(combination):
+            print(f"Skipping configuration already in results.csv: {combination}")
+            continue
+        print(f"Queued configuration: {combination}")
+        pending.append(combination)
+
+    datasets_to_prepare = list(
+        dict.fromkeys(item["dataset"] for item in pending)
+    )
+    for dataset in datasets_to_prepare:
         if _is_processed_dataset_current(dataset):
             print(f"Using current preprocessed data: {dataset}")
         else:
             print(f"Preprocessing dataset: {dataset}")
             preprocess(dataset=dataset, task=Task.NEXT_ACTIVITY)
-
-    pending = []
-    for combination in combinations:
-        if _is_configuration_completed(combination):
-            print(f"Skipping completed configuration: {combination}")
-            continue
-        print(f"Queued configuration: {combination}")
-        pending.append(combination)
 
     _train_configurations_parallel(pending)
 

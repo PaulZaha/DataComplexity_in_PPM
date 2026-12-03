@@ -54,6 +54,8 @@ python main.py
 
 GPU devices are detected automatically. Configurations run in parallel across
 available GPUs; dropout is disabled and training uses the complete traces.
+Before preparing data or training, `main.py` checks `results/results.csv` and
+skips configurations that already have a matching result row.
 
 ### 3. Analyze Results
 
