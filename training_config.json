@@ -2,8 +2,8 @@
     "parameter": {
         "run_number": 1,
         "parallel_gpus": 3,
-        "gpu_ids": [0],
-        "batch_size": 32,
+        "gpu_ids": [0,1,2],
+        "batch_size": 4,
         "learning_rate": 0.001,
         "epochs": 100,
         "dropout_rate": 0.1,
@@ -18,7 +18,7 @@
         {
             "dataset": "bpi12",
             "fractions": [
-                0.001
+                0.01
             ],
             "max_trace_lengths": [
                 0
@@ -31,7 +31,7 @@
         {
             "dataset": "bpi17",
             "fractions": [
-                0.001
+                0.01
             ],
             "max_trace_lengths": [
                 0
@@ -43,7 +43,7 @@
         {
             "dataset": "hospitalbilling",
             "fractions": [
-                0.001
+                0.01
             ],
             "max_trace_lengths": [
                 0
@@ -55,7 +55,7 @@
         {
             "dataset": "sepsis",
             "fractions": [
-                0.001
+                0.01
             ],
             "max_trace_lengths": [
                 0
