@@ -52,6 +52,11 @@ distribution are controlled by `gpu_setup` (`automatic`), then run:
 python main.py
 ```
 
+The `models` list supports `lstm` and `rnn` (a simple RNN) alongside
+`transformer` and its variants. Both recurrent models use a masked activity
+embedding, 64 recurrent units, and predict the next activity.
+Their prefixes are right-padded for compatibility with GPU LSTM kernels.
+
 GPU devices are detected automatically. Configurations run in parallel across
 available GPUs; dropout is disabled and training uses the complete traces.
 Before preparing data or training, `main.py` checks `results/results.csv` and

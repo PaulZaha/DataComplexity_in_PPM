@@ -24,6 +24,13 @@ are written to `meta_model/outputs/leave_one_dataset_out/<dataset>/`. Combined
 out-of-fold predictions and per-dataset plus overall metrics are saved in
 `meta_model/outputs/leave_one_dataset_out/`.
 
+The mean predictor baseline uses the mean target value of the same training
+rows used to fit XGBoost in each fold, excluding both the internal validation
+split and the held-out dataset. Its predictions are stored alongside the
+XGBoost predictions as `mean_predicted_train_validation_gap`; the metrics CSV
+reports `mean_predictor_mae` and `mean_predictor_r2` per dataset and overall.
+Overall metrics are calculated from the combined out-of-fold predictions.
+
 ## Configuration
 
 The target column, feature selection, and complexity features are configured

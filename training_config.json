@@ -1,12 +1,17 @@
 {
   "models": [
-    "transformer"
+    "transformer",
+    "lstm",
+    "rnn"
   ],
   "learning_rate": [
-    0.001
+    0.001,
+    
   ],
   "batch_size": [
-    4
+    4,
+    8,
+    16
   ],
   "epochs": 10,
   "gpu_setup": "automatic"

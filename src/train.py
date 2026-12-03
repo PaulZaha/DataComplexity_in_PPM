@@ -14,7 +14,7 @@ import tensorflow as tf
 from sklearn import metrics
 from sklearn.utils.class_weight import compute_class_weight
 
-from src.models.processtransformer.models import transformer
+from src.models.processtransformer.models import recurrent, transformer
 
 SEED = 42
 
@@ -273,18 +273,22 @@ def train_and_evaluate(
         f"{complexity_metrics['nr_cases']} train cases"
     )
 
+    normalized_model = _normalize_model_name(model_name)
+    padding = "post" if normalized_model in ("lstm", "rnn") else "pre"
     max_case_length = _get_max_case_length(train_df["prefix"].values)
     train_token_x, train_token_y = _prepare_data_next_activity(
         train_df,
         x_word_dict,
         y_word_dict,
         max_case_length,
+        padding=padding,
     )
     val_token_x, val_token_y = _prepare_data_next_activity(
         val_df,
         x_word_dict,
         y_word_dict,
         max_case_length,
+        padding=padding,
     )
 
     classes = np.unique(train_token_y)
@@ -302,25 +306,33 @@ def train_and_evaluate(
     random.seed(SEED)
     np.random.seed(SEED)
     tf.random.set_seed(SEED)
-    variant = _get_transformer_variant_config(model_name)
     with strategy.scope():
-        transformer_model = transformer.get_next_activity_model(
-            max_case_length=max_case_length,
-            vocab_size=vocab_size,
-            output_dim=num_output,
-            embed_dim=variant["embed_dim"],
-            num_heads=variant["num_heads"],
-            ff_dim=variant["ff_dim"],
-        )
-        transformer_model.compile(
+        if normalized_model in ("lstm", "rnn"):
+            model = recurrent.get_next_activity_model(
+                max_case_length=max_case_length,
+                vocab_size=vocab_size,
+                output_dim=num_output,
+                model_name=normalized_model,
+            )
+        else:
+            variant = _get_transformer_variant_config(model_name)
+            model = transformer.get_next_activity_model(
+                max_case_length=max_case_length,
+                vocab_size=vocab_size,
+                output_dim=num_output,
+                embed_dim=variant["embed_dim"],
+                num_heads=variant["num_heads"],
+                ff_dim=variant["ff_dim"],
+            )
+        model.compile(
             optimizer=tf.keras.optimizers.Adam(learning_rate, clipnorm=1.0),
             loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True),
             metrics=[tf.keras.metrics.SparseCategoricalAccuracy()],
         )
 
-    model_parameter_count = int(transformer_model.count_params())
+    model_parameter_count = int(model.count_params())
     print(
-        f"Using transformer variant '{variant['variant']}' with "
+        f"Using model '{model_name}' with "
         f"{model_parameter_count} parameters"
     )
     monitor_metric = "val_loss" if len(val_token_y) else "loss"
@@ -370,18 +382,19 @@ def train_and_evaluate(
     else:
         print("Validation tokens are empty; fitting without validation_data.")
 
-    history = transformer_model.fit(**fit_kwargs)
+    history = model.fit(**fit_kwargs)
     test_token_x, test_token_y = _prepare_data_next_activity(
         test_df,
         x_word_dict,
         y_word_dict,
         max_case_length,
+        padding=padding,
     )
     test_dataset = tf.data.Dataset.from_tensor_slices(test_token_x).batch(
         effective_batch_size,
         drop_remainder=False,
     )
-    logits = transformer_model.predict(test_dataset, verbose=0)
+    logits = model.predict(test_dataset, verbose=0)
     predictions = np.argmax(logits, axis=1)
     accuracy = metrics.accuracy_score(test_token_y, predictions)
     precision, recall, fscore, _ = metrics.precision_recall_fscore_support(
@@ -441,6 +454,7 @@ def _prepare_data_next_activity(
     x_word_dict,
     y_word_dict,
     max_case_length,
+    padding="pre",
 ):
     """Prepare full, untruncated prefixes for next-activity prediction."""
     token_x = [
@@ -454,5 +468,6 @@ def _prepare_data_next_activity(
     token_x = tf.keras.preprocessing.sequence.pad_sequences(
         token_x,
         maxlen=max_case_length,
+        padding=padding,
     )
     return np.asarray(token_x, dtype=np.int32), token_y

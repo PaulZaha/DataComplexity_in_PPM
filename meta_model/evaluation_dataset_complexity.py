@@ -162,6 +162,7 @@ def run_xgb_regressor(
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
     print(f"Trainingsdaten: {X_train.shape[0]} Zeilen")
     print(f"Testdaten: {X_test.shape[0]} Zeilen")
+    mean_prediction = float(y_train.mean())
 
     model = xgb.XGBRegressor(
         n_estimators=1500,
@@ -184,6 +185,10 @@ def run_xgb_regressor(
     r2 = r2_score(y_test, predictions)
     print(f"Internal validation MAE: {mae:.4f}")
     print(f"Internal validation R² Score: {r2:.4f}")
+    print(
+        "Internal validation mean predictor MAE: "
+        f"{mean_absolute_error(y_test, np.full(len(y_test), mean_prediction)):.4f}"
+    )
 
     if fShowXgbImportancePlot:
         xgb.plot_importance(model, max_num_features=11, importance_type='gain')
@@ -252,7 +257,7 @@ def run_xgb_regressor(
     model_path = output_dir / "xgboost_train_validation_gap.json"
     model.save_model(str(output_dir / "xgboost_train_validation_gap.ubj"))
     model.save_model(str(model_path))
-    return model_path
+    return model_path, mean_prediction
 
 
 def train_meta_model(results_csv, train_datasets, output_dir: Path):
@@ -261,14 +266,14 @@ def train_meta_model(results_csv, train_datasets, output_dir: Path):
     training_data, scaler, pca = _add_derived_features(raw_training_data)
     training_data.to_csv(output_dir / "training_data_complete.csv", index=False)
 
-    model_path = run_xgb_regressor(
+    model_path, mean_prediction = run_xgb_regressor(
         df=training_data,
         model_type='',
         dataset='training_datasets',
         output_dir=output_dir,
         cols_to_drop=META_MODEL_COLS_TO_DROP,
     )
-    return model_path, scaler, pca
+    return model_path, scaler, pca, mean_prediction
 
 
 def evaluate_dataset(
@@ -278,6 +283,7 @@ def evaluate_dataset(
     output_dir: Path,
     scaler: StandardScaler,
     pca: PCA,
+    mean_prediction: float,
 ):
     xgb_model = xgb.Booster()
     xgb_model.load_model(str(xgb_model_json))
@@ -298,6 +304,11 @@ def evaluate_dataset(
     r2 = r2_score(y_eval, y_pred) if len(y_eval) > 1 else np.nan
     print(f"MAE: {mae:.4f}")
     print(f"R² Score: {r2:.4f}")
+    mean_predictions = np.full(len(y_eval), mean_prediction)
+    mean_mae = mean_absolute_error(y_eval, mean_predictions)
+    mean_r2 = r2_score(y_eval, mean_predictions) if len(y_eval) > 1 else np.nan
+    print(f"Mean predictor MAE: {mean_mae:.4f}")
+    print(f"Mean predictor R² Score: {mean_r2:.4f}")
 
     prediction_columns = [
         "dataset",
@@ -309,6 +320,7 @@ def evaluate_dataset(
     predictions = df_eval[prediction_columns].copy()
     predictions[TARGET_COLUMN] = y_eval.to_numpy()
     predictions["predicted_train_validation_gap"] = y_pred
+    predictions["mean_predicted_train_validation_gap"] = mean_predictions
     predictions.to_csv(output_dir / f"evaluation_{dataset}.csv", index=False)
 
     explainer = shap.TreeExplainer(xgb_model)
@@ -370,7 +382,7 @@ def run_meta_model_pipeline(
             f"Hold-out: {evaluation_dataset}; "
             f"training on: {train_datasets}"
         )
-        model_path, scaler, pca = train_meta_model(
+        model_path, scaler, pca, mean_prediction = train_meta_model(
             results_csv=results_csv,
             train_datasets=train_datasets,
             output_dir=fold_output_dir,
@@ -382,6 +394,7 @@ def run_meta_model_pipeline(
             output_dir=fold_output_dir,
             scaler=scaler,
             pca=pca,
+            mean_prediction=mean_prediction,
         )
         fold_predictions.append(predictions)
         fold_metrics.append({
@@ -396,6 +409,18 @@ def run_meta_model_pipeline(
                 r2_score(
                     predictions[TARGET_COLUMN],
                     predictions["predicted_train_validation_gap"],
+                )
+                if len(predictions) > 1
+                else np.nan
+            ),
+            "mean_predictor_mae": mean_absolute_error(
+                predictions[TARGET_COLUMN],
+                predictions["mean_predicted_train_validation_gap"],
+            ),
+            "mean_predictor_r2": (
+                r2_score(
+                    predictions[TARGET_COLUMN],
+                    predictions["mean_predicted_train_validation_gap"],
                 )
                 if len(predictions) > 1
                 else np.nan
@@ -419,6 +444,18 @@ def run_meta_model_pipeline(
             r2_score(
                 all_predictions[TARGET_COLUMN],
                 all_predictions["predicted_train_validation_gap"],
+            )
+            if len(all_predictions) > 1
+            else np.nan
+        ),
+        "mean_predictor_mae": mean_absolute_error(
+            all_predictions[TARGET_COLUMN],
+            all_predictions["mean_predicted_train_validation_gap"],
+        ),
+        "mean_predictor_r2": (
+            r2_score(
+                all_predictions[TARGET_COLUMN],
+                all_predictions["mean_predicted_train_validation_gap"],
             )
             if len(all_predictions) > 1
             else np.nan
