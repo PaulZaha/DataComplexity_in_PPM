@@ -60,7 +60,7 @@ META_MODEL_FEATURES_TO_DROP = []
 META_MODEL_COLS_TO_DROP = [
     column for column in BASE_INFORMATION_COLUMNS
     if column not in META_MODEL_DEFAULT_FEATURES
-] + ['model'] + META_MODEL_FEATURES_TO_DROP
+] + ['dataset', 'model'] + META_MODEL_FEATURES_TO_DROP
 
 COLS_FOR_PCA = [
     'nr_variants', 'mean_trace_length', 'trace_entropy', 'variant_entropy'
