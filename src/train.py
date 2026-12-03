@@ -400,6 +400,8 @@ def train_and_evaluate(
         "model": model_name,
         "learning_rate": float(learning_rate),
         "batch_size": int(batch_size),
+        "epochs": epochs,
+        "gpu_setup": str(parameters.get("gpu_setup", "automatic")),
         **complexity_metrics,
         "accuracy": float(accuracy),
         "precision": float(precision),

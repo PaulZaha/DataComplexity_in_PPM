@@ -15,7 +15,6 @@ if __package__:
     from .analysis_config import (
         COLS_FOR_PCA,
         LOGARITHMIC_FEATURES,
-        META_EVALUATION_DATASET,
         META_MODEL_COLS_TO_DROP,
         META_MODEL_DEFAULT_FEATURES,
         TARGET_COLUMN,
@@ -24,7 +23,6 @@ else:
     from analysis_config import (
         COLS_FOR_PCA,
         LOGARITHMIC_FEATURES,
-        META_EVALUATION_DATASET,
         META_MODEL_COLS_TO_DROP,
         META_MODEL_DEFAULT_FEATURES,
         TARGET_COLUMN,
@@ -46,6 +44,7 @@ def build_feature_dataset(results_csv: str | Path, datasets) -> pd.DataFrame:
         "model",
         "learning_rate",
         "batch_size",
+        "epochs",
         "model_parameters",
         "nr_cases",
         "nr_distinct_activities",
@@ -71,6 +70,7 @@ def build_feature_dataset(results_csv: str | Path, datasets) -> pd.DataFrame:
     numeric_columns = [
         "learning_rate",
         "batch_size",
+        "epochs",
         "model_parameters",
         "nr_cases",
         "nr_distinct_activities",
@@ -96,6 +96,7 @@ def build_feature_dataset(results_csv: str | Path, datasets) -> pd.DataFrame:
         "model",
         "learning_rate",
         "batch_size",
+        "epochs",
     ]
     aggregate_columns = [
         column for column in numeric_columns if column not in group_columns
@@ -181,8 +182,8 @@ def run_xgb_regressor(
     predictions = model.predict(X_test)
     mae = mean_absolute_error(y_test, predictions)
     r2 = r2_score(y_test, predictions)
-    print(f"MAE: {mae:.4f}")
-    print(f"R² Score: {r2:.4f}")
+    print(f"Internal validation MAE: {mae:.4f}")
+    print(f"Internal validation R² Score: {r2:.4f}")
 
     if fShowXgbImportancePlot:
         xgb.plot_importance(model, max_num_features=11, importance_type='gain')
@@ -298,10 +299,17 @@ def evaluate_dataset(
     print(f"MAE: {mae:.4f}")
     print(f"R² Score: {r2:.4f}")
 
-    pd.DataFrame({
-        TARGET_COLUMN: y_eval.to_numpy(),
-        "predicted_train_validation_gap": y_pred,
-    }).to_csv(output_dir / f"evaluation_{dataset}.csv", index=False)
+    prediction_columns = [
+        "dataset",
+        "model",
+        "learning_rate",
+        "batch_size",
+        "epochs",
+    ]
+    predictions = df_eval[prediction_columns].copy()
+    predictions[TARGET_COLUMN] = y_eval.to_numpy()
+    predictions["predicted_train_validation_gap"] = y_pred
+    predictions.to_csv(output_dir / f"evaluation_{dataset}.csv", index=False)
 
     explainer = shap.TreeExplainer(xgb_model)
     shap_values = explainer.shap_values(X_eval)
@@ -318,48 +326,111 @@ def evaluate_dataset(
     plt.savefig(output_dir / 'SHAP_Summary_Eval.pdf')
     plt.close()
 
+    return predictions
 
-def run_meta_model_pipeline(results_csv: str | Path = "./results/results.csv") -> None:
+
+def run_meta_model_pipeline(
+    results_csv: str | Path = "./results/results.csv",
+    datasets: list[str] | None = None,
+) -> None:
     results_csv = Path(results_csv)
     if not results_csv.exists():
         raise FileNotFoundError(f"Training results CSV not found: {results_csv}")
 
     result_datasets = pd.read_csv(results_csv, usecols=["dataset"])["dataset"]
     available_datasets = sorted(result_datasets.dropna().astype(str).unique())
-    if META_EVALUATION_DATASET not in available_datasets:
+    evaluation_datasets = (
+        available_datasets
+        if datasets is None
+        else list(dict.fromkeys(str(dataset) for dataset in datasets))
+    )
+    missing_datasets = set(evaluation_datasets).difference(available_datasets)
+    if missing_datasets:
         raise ValueError(
-            f"Evaluation dataset '{META_EVALUATION_DATASET}' is missing from "
-            f"{results_csv}."
+            "Configured datasets are missing from the results CSV: "
+            f"{sorted(missing_datasets)}"
         )
-    train_datasets = [
-        dataset
-        for dataset in available_datasets
-        if dataset != META_EVALUATION_DATASET
-    ]
-    if not train_datasets:
+    if len(evaluation_datasets) < 2:
         raise ValueError(
-            "At least one dataset besides the evaluation dataset is required "
-            "to train the meta-model."
+            "Leave-one-dataset-out evaluation requires at least two datasets."
         )
 
     output_dir = Path(__file__).parent / "outputs"
-    print(f"Training meta-model on datasets: {train_datasets}")
-    model_path, scaler, pca = train_meta_model(
-        results_csv=results_csv,
-        train_datasets=train_datasets,
-        output_dir=output_dir,
+    fold_root = output_dir / "leave_one_dataset_out"
+    fold_metrics = []
+    fold_predictions = []
+    for evaluation_dataset in evaluation_datasets:
+        train_datasets = [
+            dataset
+            for dataset in evaluation_datasets
+            if dataset != evaluation_dataset
+        ]
+        fold_output_dir = fold_root / evaluation_dataset
+        print(
+            f"Hold-out: {evaluation_dataset}; "
+            f"training on: {train_datasets}"
+        )
+        model_path, scaler, pca = train_meta_model(
+            results_csv=results_csv,
+            train_datasets=train_datasets,
+            output_dir=fold_output_dir,
+        )
+        predictions = evaluate_dataset(
+            dataset=evaluation_dataset,
+            results_csv=results_csv,
+            xgb_model_json=model_path,
+            output_dir=fold_output_dir,
+            scaler=scaler,
+            pca=pca,
+        )
+        fold_predictions.append(predictions)
+        fold_metrics.append({
+            "evaluation_dataset": evaluation_dataset,
+            "training_datasets": ", ".join(train_datasets),
+            "n_samples": len(predictions),
+            "mae": mean_absolute_error(
+                predictions[TARGET_COLUMN],
+                predictions["predicted_train_validation_gap"],
+            ),
+            "r2": (
+                r2_score(
+                    predictions[TARGET_COLUMN],
+                    predictions["predicted_train_validation_gap"],
+                )
+                if len(predictions) > 1
+                else np.nan
+            ),
+        })
+
+    all_predictions = pd.concat(fold_predictions, ignore_index=True)
+    all_predictions.to_csv(
+        fold_root / "leave_one_dataset_out_predictions.csv",
+        index=False,
     )
-    print(f"Evaluating meta-model on dataset: {META_EVALUATION_DATASET}")
-    evaluate_dataset(
-        dataset=META_EVALUATION_DATASET,
-        results_csv=results_csv,
-        xgb_model_json=model_path,
-        output_dir=output_dir,
-        scaler=scaler,
-        pca=pca,
+    overall_metrics = {
+        "evaluation_dataset": "ALL",
+        "training_datasets": "all other configured datasets per fold",
+        "n_samples": len(all_predictions),
+        "mae": mean_absolute_error(
+            all_predictions[TARGET_COLUMN],
+            all_predictions["predicted_train_validation_gap"],
+        ),
+        "r2": (
+            r2_score(
+                all_predictions[TARGET_COLUMN],
+                all_predictions["predicted_train_validation_gap"],
+            )
+            if len(all_predictions) > 1
+            else np.nan
+        ),
+    }
+    pd.DataFrame(fold_metrics + [overall_metrics]).to_csv(
+        fold_root / "leave_one_dataset_out_metrics.csv",
+        index=False,
     )
 
-    print("END META-MODEL TRAINING AND EVALUATION")
+    print(f"Leave-one-dataset-out results saved to {fold_root}")
+    print("END LEAVE-ONE-DATASET-OUT META-MODEL EVALUATION")
 
 
 if __name__ == "__main__":

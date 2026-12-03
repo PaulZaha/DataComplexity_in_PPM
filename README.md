@@ -27,8 +27,9 @@ pip install -r requirements.txt
 
 ### 1. Add Your Dataset
 
-Put each raw XES event log directly in `data/`. The filename (without
-`.xes`) must match the dataset name in `training_config.json`, for example:
+Put each raw XES event log directly in `data/`. Every top-level `.xes` file is
+discovered and used automatically; its filename (without `.xes`) becomes the
+dataset name, for example:
 
 ```bash
 data/
@@ -37,13 +38,15 @@ data/
 ```
 
 `main.py` reads and preprocesses these XES files directly; no `xes2csv.py`
-conversion is needed. Existing `data/<dataset>.csv` files remain supported
-for compatibility, but a matching `.xes` file takes precedence.
+conversion is needed. CSV-only files are not included in the discovered
+datasets.
 
 ### 2. Train Models
 
-Configure the Cartesian product of datasets, model variants, learning rates,
-and batch sizes in `training_config.json`, then run:
+Configure model variants, learning rates, and batch sizes in
+`training_config.json`. The Cartesian product is run for every discovered XES
+dataset. Set the shared epoch limit with `epochs`; GPU discovery and
+distribution are controlled by `gpu_setup` (`automatic`), then run:
 
 ```bash
 python main.py

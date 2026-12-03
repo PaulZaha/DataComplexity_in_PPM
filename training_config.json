@@ -1,10 +1,4 @@
 {
-  "datasets": [
-    "bpi12",
-    "bpi17",
-    "hospitalbilling",
-    "sepsis"
-  ],
   "models": [
     "transformer"
   ],
@@ -13,5 +7,7 @@
   ],
   "batch_size": [
     4
-  ]
+  ],
+  "epochs": 10,
+  "gpu_setup": "automatic"
 }

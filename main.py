@@ -4,6 +4,7 @@ import os
 import re
 import time
 from itertools import product
+from pathlib import Path
 
 import pandas as pd
 
@@ -14,7 +15,6 @@ from src.preprocessing.preprocessing import (
 from src.preprocessing.utils.constants import Task
 
 GLOBAL_RESULTS_CSV = "./results/results.csv"
-DEFAULT_EPOCHS = 100
 REMOVED_RESULT_COLUMNS = [
     "output_suffix",
     "run",
@@ -28,6 +28,8 @@ REQUIRED_RESULT_COLUMNS = {
     "model",
     "learning_rate",
     "batch_size",
+    "epochs",
+    "gpu_setup",
     "nr_cases",
     "nr_distinct_activities",
     "nr_variants",
@@ -39,21 +41,52 @@ REQUIRED_RESULT_COLUMNS = {
 }
 
 
+def discover_datasets(data_directory: str | Path = "./data") -> list[str]:
+    """Return names of all top-level XES files in the data directory."""
+    data_path = Path(data_directory)
+    if not data_path.is_dir():
+        raise FileNotFoundError(f"Data directory does not exist: {data_path}")
+
+    xes_files = sorted(
+        (
+            path
+            for path in data_path.iterdir()
+            if path.is_file() and path.suffix.lower() == ".xes"
+        ),
+        key=lambda path: path.name.casefold(),
+    )
+    if not xes_files:
+        raise FileNotFoundError(
+            f"No XES event logs found directly in {data_path}."
+        )
+    return [path.stem for path in xes_files]
+
+
 def read_config():
-    """Expand the configured lists into individual training configurations."""
+    """Validate training settings and expand parameter lists into jobs."""
     with open("training_config.json", "r", encoding="utf-8") as config_file:
         config = json.load(config_file)
 
-    fields = ("datasets", "models", "learning_rate", "batch_size")
+    fields = ("models", "learning_rate", "batch_size")
     for field in fields:
         values = config.get(field)
         if not isinstance(values, list) or not values:
             raise ValueError(f"training_config.json must define a non-empty {field} list.")
 
+    datasets = discover_datasets()
+    epochs = config.get("epochs")
+    if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs <= 0:
+        raise ValueError("training_config.json must define a positive integer epochs.")
+    gpu_setup = config.get("gpu_setup")
+    if gpu_setup != "automatic":
+        raise ValueError(
+            "training_config.json gpu_setup must currently be 'automatic'."
+        )
+
     combinations = []
     seen = set()
     for dataset, model, learning_rate, batch_size in product(
-        config["datasets"],
+        datasets,
         config["models"],
         config["learning_rate"],
         config["batch_size"],
@@ -63,12 +96,16 @@ def read_config():
             "model": str(model),
             "learning_rate": float(learning_rate),
             "batch_size": int(batch_size),
+            "epochs": epochs,
+            "gpu_setup": gpu_setup,
         }
         key = (
             combination["dataset"],
             combination["model"],
             combination["learning_rate"],
             combination["batch_size"],
+            combination["epochs"],
+            combination["gpu_setup"],
         )
         if key not in seen:
             combinations.append(combination)
@@ -125,7 +162,10 @@ def _configuration_key(combination):
     model = re.sub(r"[^A-Za-z0-9._-]+", "_", combination["model"]).strip("_")
     learning_rate = format(combination["learning_rate"], ".17g")
     learning_rate = learning_rate.replace("-", "m").replace(".", "p")
-    return f"{model}_lr{learning_rate}_bs{combination['batch_size']}"
+    return (
+        f"{model}_lr{learning_rate}_bs{combination['batch_size']}"
+        f"_ep{combination['epochs']}_gpu{combination['gpu_setup']}"
+    )
 
 
 def _artifact_directory(combination):
@@ -156,6 +196,8 @@ def _result_configuration_mask(results, combination):
         "model",
         "learning_rate",
         "batch_size",
+        "epochs",
+        "gpu_setup",
     }
     if not required_columns.issubset(results.columns):
         return pd.Series(False, index=results.index)
@@ -169,6 +211,10 @@ def _result_configuration_mask(results, combination):
         & pd.to_numeric(results["batch_size"], errors="coerce").eq(
             combination["batch_size"]
         )
+        & pd.to_numeric(results["epochs"], errors="coerce").eq(
+            combination["epochs"]
+        )
+        & results["gpu_setup"].astype(str).eq(combination["gpu_setup"])
     )
 
 
@@ -212,7 +258,10 @@ def _merge_worker_result(combination):
     results.to_csv(GLOBAL_RESULTS_CSV, index=False)
 
 
-def _available_gpu_ids():
+def _available_gpu_ids(gpu_setup):
+    if gpu_setup != "automatic":
+        raise ValueError(f"Unsupported GPU setup: {gpu_setup}")
+
     visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible_devices is not None:
         device_ids = [
@@ -311,7 +360,10 @@ def _train_configurations_parallel(combinations):
     if not combinations:
         return
 
-    gpu_ids = _available_gpu_ids()
+    gpu_setup = combinations[0]["gpu_setup"]
+    if any(item["gpu_setup"] != gpu_setup for item in combinations):
+        raise ValueError("All jobs must use the same GPU setup.")
+    gpu_ids = _available_gpu_ids(gpu_setup)
     gpu_slots = _training_gpu_slots(combinations, gpu_ids)
     worker_count = min(len(gpu_slots), len(combinations))
     cpu_count = max(1, os.cpu_count() or 1)
@@ -335,7 +387,8 @@ def _train_configurations_parallel(combinations):
             gpu_ids_for_job = gpu_slots[slot_index]
             artifact_dir = _artifact_directory(combination)
             parameters = {
-                "epochs": DEFAULT_EPOCHS,
+                "epochs": combination["epochs"],
+                "gpu_setup": combination["gpu_setup"],
                 "parallel_gpus": len(gpu_ids_for_job),
                 "cpu_threads": cpu_threads,
                 "inter_op_threads": 1,
@@ -395,6 +448,7 @@ def _train_configurations_parallel(combinations):
 def main():
     combinations = read_config()
     datasets = list(dict.fromkeys(item["dataset"] for item in combinations))
+    print(f"Discovered XES event logs: {datasets}")
 
     for dataset in datasets:
         if _is_processed_dataset_current(dataset):
@@ -413,23 +467,18 @@ def main():
 
     _train_configurations_parallel(pending)
 
-    results = _read_results()
-    if REQUIRED_RESULT_COLUMNS.issubset(results.columns):
-        complete_results = results.dropna(
-            subset=list(REQUIRED_RESULT_COLUMNS)
-        )
-        available_datasets = set(complete_results["dataset"].astype(str))
-    else:
-        available_datasets = set()
-    if "bpi12" in available_datasets and len(available_datasets) > 1:
+    if len(datasets) > 1:
         print("\nTraining and evaluating the meta-model...")
         from meta_model.evaluation_dataset_complexity import run_meta_model_pipeline
 
-        run_meta_model_pipeline(results_csv=GLOBAL_RESULTS_CSV)
+        run_meta_model_pipeline(
+            results_csv=GLOBAL_RESULTS_CSV,
+            datasets=datasets,
+        )
     else:
         print(
-            "Skipping meta-model: results need bpi12 and at least one other "
-            "dataset."
+            "Skipping meta-model: leave-one-dataset-out evaluation requires "
+            "at least two configured datasets."
         )
 
 

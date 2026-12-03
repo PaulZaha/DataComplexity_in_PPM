@@ -36,12 +36,11 @@ CONFIG = {
 }
 
 TARGET_COLUMN = "train_validation_gap"
-META_EVALUATION_DATASET = "bpi12"
 
 DATASETS = ['trafficfine', 'bpi17', 'sepsis', 'bpi12', 'hospitalbilling']
 
 BASE_INFORMATION_COLUMNS = [
-    'learning_rate', 'batch_size', 'nr_cases', 'nr_distinct_activities',
+    'learning_rate', 'batch_size', 'epochs', 'nr_cases', 'nr_distinct_activities',
     'nr_variants', 'relative_nr_variants', 'mean_trace_length',
     'trace_entropy', 'variant_entropy', 'model_parameters'
 ]
@@ -52,7 +51,7 @@ MODEL_TYPES_EVALUATION = [
     ]
 
 META_MODEL_DEFAULT_FEATURES = [
-    'learning_rate', 'batch_size', 'nr_cases', 'model_parameters',
+    'learning_rate', 'batch_size', 'epochs', 'nr_cases', 'model_parameters',
     'feature_space', 'dataset_complexity_pca'
 ]
 
