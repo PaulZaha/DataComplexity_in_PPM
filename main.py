@@ -1,7 +1,9 @@
 import json
+import hashlib
 import multiprocessing as mp
 import os
 import shutil
+import time
 
 import pandas as pd
 import matplotlib
@@ -36,6 +38,7 @@ def read_config():
                 for max_trace_length in max_trace_lengths:
 
                     parameters = dict(base_parameters)
+                    parameters.update(run.get("parameters", {}))
                     parameters["max_trace_length"] = int(max_trace_length)
 
                     combination = {
@@ -79,6 +82,21 @@ def load_and_split_data(dataset_name):
 
     return (train_df, val_df, test_df, x_word_dict, y_word_dict,
             vocab_size, num_output)
+
+
+def _is_processed_dataset_current(dataset_name):
+    raw_path = f"./data/{dataset_name}.csv"
+    processed_paths = [
+        f"./data/processed/{dataset_name}/{filename}"
+        for filename in ("metadata.json", "train.csv", "val.csv", "test.csv")
+    ]
+    if not os.path.exists(raw_path) or not all(
+        os.path.exists(path) for path in processed_paths
+    ):
+        return False
+
+    raw_mtime = os.path.getmtime(raw_path)
+    return all(os.path.getmtime(path) >= raw_mtime for path in processed_paths)
 
 
 def _artifact_paths(dataset_name, model_name, fraction, suffix=""):
@@ -176,7 +194,6 @@ def _is_training_combination_completed(
     model_name,
     fraction,
     output_suffix,
-    run_number,
 ):
     paths = _artifact_paths(
         dataset_name=dataset_name,
@@ -192,10 +209,7 @@ def _is_training_combination_completed(
         fraction=fraction,
         output_suffix=output_suffix,
     )
-    required_run_count = int(run_number)
-    required_runs = set(range(1, required_run_count + 1))
-
-    return required_runs.issubset(completed_runs), completed_runs
+    return 1 in completed_runs, completed_runs
 
 
 def _plot_loss_from_history(
@@ -247,7 +261,6 @@ def _plot_loss_from_history(
     ax.set_title(title)
     ax.legend(fontsize="small", ncol=2)
     parameter_lines = [
-        f"runs={int(parameters.get('run_number', 0))}",
         f"batch={int(parameters.get('batch_size', 0))}",
         f"lr={float(parameters.get('learning_rate', 0.0))}",
         f"epochs={int(parameters.get('epochs', 0))}",
@@ -389,8 +402,19 @@ def _merge_partial_results(dataset_name, model_name, fraction, suffixes, paramet
 
 
 def _run_training_worker(job):
-    # Set visible GPU before importing TensorFlow via src.train.
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(job["gpu_id"])
+    gpu_ids = job["gpu_ids"]
+    cpu_threads = job["cpu_threads"]
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpu_ids))
+    for variable in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "TF_NUM_INTRAOP_THREADS",
+    ):
+        os.environ[variable] = str(cpu_threads)
+    os.environ["TF_NUM_INTEROP_THREADS"] = "1"
+
     from src.train import train_and_evaluate
 
     (train_df, val_df, test_df, x_word_dict, y_word_dict,
@@ -411,150 +435,247 @@ def _run_training_worker(job):
     )
 
 
-def _split_runs(total_runs, workers):
-    base = total_runs // workers
-    remainder = total_runs % workers
-    split = []
-    start = 0
-    for i in range(workers):
-        count = base + (1 if i < remainder else 0)
-        if count == 0:
-            continue
-        split.append((start, count))
-        start += count
-    return split
+def _configuration_signature(combination):
+    parameters = {
+        key: value
+        for key, value in combination["parameters"].items()
+        if key not in {
+            "output_suffix",
+            "parallel_gpus",
+            "gpu_ids",
+            "cpu_threads",
+            "inter_op_threads",
+        }
+    }
+    identity = {
+        "dataset": combination["dataset"],
+        "fraction": float(combination["fraction"]),
+        "model_name": combination["model_name"],
+        "max_trace_length": combination["max_trace_length"],
+        "parameters": parameters,
+    }
+    return json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def _train_parallel_by_gpu(dataset_name, fraction, model_name, parameters):
-    parallel_gpus = int(parameters.get("parallel_gpus", 1))
-    gpu_ids = parameters.get("gpu_ids", list(range(parallel_gpus)))
-    run_number = int(parameters.get("run_number", 30))
-    total_runs = run_number
-
-    worker_count = min(parallel_gpus, len(gpu_ids), total_runs)
-    if worker_count <= 1:
-        print("Parallel workers disabled; running single-process training.")
-        from src.train import train_and_evaluate
-        (train_df, val_df, test_df, x_word_dict, y_word_dict,
-         vocab_size, num_output) = load_and_split_data(dataset_name)
-        train_and_evaluate(
-            train_df=train_df,
-            val_df=val_df,
-            test_df=test_df,
-            x_word_dict=x_word_dict,
-            y_word_dict=y_word_dict,
-            vocab_size=vocab_size,
-            num_output=num_output,
-            dataset_name=dataset_name,
-            fraction=fraction,
-            model_name=model_name,
-            parameters=parameters,
+def _assign_configuration_suffixes(combinations):
+    signatures_by_artifact = {}
+    for combination in combinations:
+        parameters = combination["parameters"]
+        artifact_key = (
+            combination["dataset"],
+            combination["model_name"],
+            float(combination["fraction"]),
+            str(parameters.get("output_suffix", "")),
         )
-        return
+        signatures_by_artifact.setdefault(artifact_key, set()).add(
+            _configuration_signature(combination)
+        )
 
-    selected_gpu_ids = gpu_ids[:worker_count]
-    tmp_dir = f"./results/{dataset_name}/.tmp_parallel"
-    if not os.path.exists(tmp_dir):
-        os.makedirs(tmp_dir)
-    print(
-        f"Launching {worker_count} workers for {total_runs} runs "
-        f"on GPUs {selected_gpu_ids}"
+    assigned = []
+    seen = set()
+    for combination in combinations:
+        signature = _configuration_signature(combination)
+        parameters = combination["parameters"]
+        base_suffix = str(parameters.get("output_suffix", ""))
+        artifact_key = (
+            combination["dataset"],
+            combination["model_name"],
+            float(combination["fraction"]),
+            base_suffix,
+        )
+        identity = (artifact_key, signature)
+        if identity in seen:
+            continue
+        seen.add(identity)
+
+        if len(signatures_by_artifact[artifact_key]) > 1:
+            config_hash = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:10]
+            parameters["output_suffix"] = f"{base_suffix}__cfg{config_hash}"
+        else:
+            parameters["output_suffix"] = base_suffix
+        assigned.append(combination)
+
+    return assigned
+
+
+def _training_gpu_slots(combinations):
+    parameters = combinations[0]["parameters"]
+    parallel_gpus = max(0, int(parameters.get("parallel_gpus", 1)))
+    configured_gpu_ids = parameters.get(
+        "gpu_ids",
+        list(range(parallel_gpus)),
     )
+    gpu_ids = list(dict.fromkeys(int(gpu_id) for gpu_id in configured_gpu_ids))
+    gpu_ids = gpu_ids[:parallel_gpus]
 
-    run_splits = _split_runs(total_runs, worker_count)
-    jobs = []
-    worker_suffixes = []
-    base_output_suffix = str(parameters.get("output_suffix", ""))
+    if gpu_ids:
+        if len(combinations) == 1:
+            return [gpu_ids]
+        return [[gpu_id] for gpu_id in gpu_ids]
 
-    for worker_idx, ((run_start, run_count), gpu_id) in enumerate(
-        zip(run_splits, selected_gpu_ids)
-    ):
-        worker_suffix = f"{base_output_suffix}__tmpw{worker_idx}"
-        worker_suffixes.append(worker_suffix)
-        worker_params = dict(parameters)
-        worker_params["run_number"] = run_count
-        worker_params["run_start"] = run_start
-        worker_params["output_suffix"] = worker_suffix
-        worker_params["parallel_gpus"] = 1
-        jobs.append({
-            "dataset_name": dataset_name,
-            "fraction": fraction,
-            "model_name": model_name,
-            "gpu_id": gpu_id,
-            "parameters": worker_params,
-        })
+    cpu_count = max(1, os.cpu_count() or 1)
+    return [[] for _ in range(min(cpu_count, len(combinations)))]
 
-    ctx = mp.get_context("spawn")
-    processes = []
-    for job in jobs:
+
+def _start_training_worker(ctx, job):
+    gpu_ids = job["gpu_ids"]
+    cpu_threads = job["cpu_threads"]
+    environment = {
+        "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpu_ids)),
+        "OMP_NUM_THREADS": str(cpu_threads),
+        "OPENBLAS_NUM_THREADS": str(cpu_threads),
+        "MKL_NUM_THREADS": str(cpu_threads),
+        "NUMEXPR_NUM_THREADS": str(cpu_threads),
+        "TF_NUM_INTRAOP_THREADS": str(cpu_threads),
+        "TF_NUM_INTEROP_THREADS": "1",
+    }
+    previous_environment = {
+        key: os.environ.get(key)
+        for key in environment
+    }
+
+    try:
+        os.environ.update(environment)
         process = ctx.Process(target=_run_training_worker, args=(job,))
         process.start()
-        processes.append(process)
+    finally:
+        for key, value in previous_environment.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    return process
 
-    for process in processes:
-        process.join()
 
-    failed = [p.exitcode for p in processes if p.exitcode != 0]
-    if failed:
-        raise RuntimeError(f"One or more training workers failed: {failed}")
+def _train_configurations_parallel(combinations):
+    if not combinations:
+        return
 
-    _merge_partial_results(
-        dataset_name,
-        model_name,
-        fraction,
-        worker_suffixes,
-        parameters,
+    gpu_slots = _training_gpu_slots(combinations)
+    worker_count = min(len(gpu_slots), len(combinations))
+    cpu_count = max(1, os.cpu_count() or 1)
+    cpu_threads = max(1, cpu_count // worker_count)
+    print(
+        f"Launching {worker_count} configuration workers "
+        f"with {cpu_threads} CPU threads each; GPU slots={gpu_slots}"
     )
+
+    context = mp.get_context("spawn")
+    pending = list(combinations)
+    free_slots = list(range(len(gpu_slots)))
+    active = {}
+    completed = []
+    failures = []
+
+    while pending or active:
+        while pending and free_slots and not failures:
+            combination = pending.pop(0)
+            slot_index = free_slots.pop(0)
+            parameters = dict(combination["parameters"])
+            base_suffix = str(parameters.get("output_suffix", ""))
+            worker_suffix = f"{base_suffix}__tmpw0"
+            gpu_ids = gpu_slots[slot_index]
+            parameters["output_suffix"] = worker_suffix
+            parameters["parallel_gpus"] = len(gpu_ids)
+            parameters["cpu_threads"] = cpu_threads
+            parameters["inter_op_threads"] = 1
+            job = {
+                "dataset_name": combination["dataset"],
+                "fraction": combination["fraction"],
+                "model_name": combination["model_name"],
+                "gpu_ids": gpu_ids,
+                "cpu_threads": cpu_threads,
+                "parameters": parameters,
+            }
+            process = _start_training_worker(context, job)
+            active[process.pid] = (
+                process,
+                combination,
+                worker_suffix,
+                slot_index,
+            )
+            print(
+                f"Started {combination['dataset']} / {combination['model_name']} "
+                f"/ fraction={combination['fraction']} on GPUs {gpu_ids or 'CPU'}"
+            )
+
+        finished_ids = [
+            process_id
+            for process_id, (process, _, _, _) in active.items()
+            if not process.is_alive()
+        ]
+        if not finished_ids:
+            if active:
+                time.sleep(0.1)
+            elif pending and failures:
+                break
+            continue
+
+        for process_id in finished_ids:
+            process, combination, worker_suffix, slot_index = active.pop(process_id)
+            process.join()
+            free_slots.append(slot_index)
+            free_slots.sort()
+            if process.exitcode != 0:
+                failures.append(
+                    f"{combination['dataset']}/{combination['model_name']} "
+                    f"exited with code {process.exitcode}"
+                )
+                continue
+            completed.append((combination, worker_suffix))
+
+    if failures:
+        raise RuntimeError(
+            "One or more configuration workers failed: " + "; ".join(failures)
+        )
+
+    for combination, worker_suffix in completed:
+        _merge_partial_results(
+            combination["dataset"],
+            combination["model_name"],
+            combination["fraction"],
+            [worker_suffix],
+            combination["parameters"],
+        )
 
 
 def main():
     """Main: preprocessing, then training with different configs."""
 
-    # Read configuration
-    training_combinations = read_config()
-
-    # Group by dataset to avoid duplicate preprocessing
+    training_combinations = _assign_configuration_suffixes(read_config())
     datasets_seen = set()
+    for combination in training_combinations:
+        dataset_name = combination["dataset"]
+        if dataset_name not in datasets_seen:
+            print(f"\n{'='*60}")
+            if _is_processed_dataset_current(dataset_name):
+                print(f"Using current preprocessed data: {dataset_name}")
+            else:
+                print(f"Preprocessing dataset: {dataset_name}")
+                preprocess(
+                    dataset=dataset_name,
+                    task=Task.NEXT_ACTIVITY
+                )
+            print(f"{'='*60}")
+            datasets_seen.add(dataset_name)
 
+    pending_combinations = []
     for combination in training_combinations:
         dataset_name = combination["dataset"]
         fraction = combination["fraction"]
         model_name = combination["model_name"]
         max_trace_length = combination["max_trace_length"]
-        parameters = combination["parameters"]
-        output_suffix = parameters.get("output_suffix", "")
-        run_number = int(parameters.get("run_number", 30))
-
-        # Preprocess dataset only once per unique dataset
-        if dataset_name not in datasets_seen:
-            print(f"\n{'='*60}")
-            print(f"Preprocessing dataset: {dataset_name}")
-            print(f"{'='*60}")
-            preprocess(
-                dataset=dataset_name,
-                task=Task.NEXT_ACTIVITY
-            )
-            datasets_seen.add(dataset_name)
-
-        print(f"\n{'='*60}")
-        print(f"Training: {dataset_name} | Frac: {fraction} |"
-              f" Model: {model_name} |"
-              f" MaxTraceLen: {max_trace_length} |"
-              f" Runs: {run_number}")
-        print(f"{'='*60}")
-
+        output_suffix = combination["parameters"].get("output_suffix", "")
         is_completed, completed_runs = _is_training_combination_completed(
             dataset_name=dataset_name,
             model_name=model_name,
             fraction=fraction,
             output_suffix=output_suffix,
-            run_number=run_number,
         )
         if is_completed:
             print(
-                "Skipping training combination because results already exist "
-                "for all requested run positions "
-                f"(1..{run_number})."
+                "Skipping completed configuration: "
+                f"{dataset_name} / {model_name} / fraction={fraction}"
             )
             continue
 
@@ -564,14 +685,13 @@ def main():
                 f"{sorted(completed_runs)}"
             )
 
-        print(f"\nLoading data for {dataset_name}...")
-        train_df, _, _, _, _, _, _ = load_and_split_data(dataset_name)
-        _train_parallel_by_gpu(
-            dataset_name=dataset_name,
-            fraction=fraction,
-            model_name=model_name,
-            parameters=parameters,
+        print(
+            f"Queued: {dataset_name} | fraction={fraction} | "
+            f"model={model_name} | max_trace_length={max_trace_length}"
         )
+        pending_combinations.append(combination)
+
+    _train_configurations_parallel(pending_combinations)
 
     print("\nTraining and evaluating the meta-model...")
     from meta_model.evaluation_dataset_complexity import run_meta_model_pipeline

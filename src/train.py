@@ -325,7 +325,6 @@ def _save_artifacts(results_df, history_df, results_csv, history_csv, loss_plot,
     ax.set_title(title)
     ax.legend(fontsize="small", ncol=2)
     parameter_lines = [
-        f"runs={int(parameters.get('run_number', 0))}",
         f"batch={int(parameters.get('batch_size', 0))}",
         f"lr={float(parameters.get('learning_rate', 0.0))}",
         f"epochs={int(parameters.get('epochs', 0))}",
@@ -577,16 +576,23 @@ def train_and_evaluate(
         dataset_name: Name of dataset
         fraction: Fraction of training data to use
         model_name: Name of model architecture
-        parameters: Dict with run_number, batch_size, learning_rate,
+        parameters: Dict with batch_size, learning_rate,
                     epochs, dropout_rate, etc.
     """
-    strategy, strategy_gpu_count = _build_distribution_strategy(max_gpus=3)
-    if strategy_gpu_count < 3:
-        print(f"Requested up to 3 GPUs, available: {strategy_gpu_count}")
+    cpu_threads = max(1, int(parameters.get("cpu_threads", os.cpu_count() or 1)))
+    inter_op_threads = max(1, int(parameters.get("inter_op_threads", 1)))
+    tf.config.threading.set_intra_op_parallelism_threads(cpu_threads)
+    tf.config.threading.set_inter_op_parallelism_threads(inter_op_threads)
+
+    max_gpus = max(0, int(parameters.get("parallel_gpus", 3)))
+    strategy, strategy_gpu_count = _build_distribution_strategy(max_gpus=max_gpus)
+    if strategy_gpu_count < max_gpus:
+        print(
+            f"Requested up to {max_gpus} GPUs, available: "
+            f"{strategy_gpu_count}"
+        )
 
     # Extract parameters
-    assigned_run_positions = int(parameters.get("run_number", 30))
-    run_start = int(parameters.get("run_start", 0))
     batch_size = int(parameters.get("batch_size", 8))
     learning_rate = float(parameters.get("learning_rate", 0.001))
     epochs = int(parameters.get("epochs", 25))
@@ -654,9 +660,7 @@ def train_and_evaluate(
     transformer_variant = _get_transformer_variant_config(model_name)
     model_parameter_count = None
 
-    run_ids = list(
-        range(run_start + 1, run_start + assigned_run_positions + 1)
-    )
+    run_ids = [1]
     existing_in_target = sorted([r for r in completed_runs if r in run_ids])
     if existing_in_target:
         print(
