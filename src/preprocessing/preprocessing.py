@@ -1,7 +1,22 @@
 import time
+from pathlib import Path
 
 from src.preprocessing.utils.processor import LogsDataProcessor
 from src.preprocessing.utils.constants import Task
+
+
+def raw_dataset_path(dataset: str) -> Path:
+    """Return the raw dataset file, preferring XES over legacy CSV input."""
+    data_dir = Path("./data")
+    for extension in (".xes", ".csv"):
+        filepath = data_dir / f"{dataset}{extension}"
+        if filepath.is_file():
+            return filepath
+
+    raise FileNotFoundError(
+        f"Dataset '{dataset}' was not found. Expected "
+        f"'./data/{dataset}.xes' (or legacy './data/{dataset}.csv')."
+    )
 
 
 def preprocess(dataset: str, task: Task):
@@ -16,7 +31,7 @@ def preprocess(dataset: str, task: Task):
 
     data_processor = LogsDataProcessor(
         name=dataset,
-        filepath=f"./data/{dataset}.csv",
+        filepath=raw_dataset_path(dataset),
         columns=["case:concept:name", "concept:name", "time:timestamp"],
         dir_path=f"./data/processed/{dataset}",
         pool=12

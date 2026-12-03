@@ -22,7 +22,8 @@ def generate_train_validation_gap_targets(
     required_columns = {
         "dataset",
         "model",
-        "fraction",
+        "learning_rate",
+        "batch_size",
         TARGET_COLUMN,
     }
     missing_columns = required_columns.difference(results.columns)
@@ -32,15 +33,6 @@ def generate_train_validation_gap_targets(
             f"{sorted(missing_columns)}"
         )
 
-    for column, default in (
-        ("max_trace_length", 0),
-        ("entropy_sampling", "full"),
-        ("output_suffix", ""),
-    ):
-        if column not in results.columns:
-            results[column] = default
-        results[column] = results[column].fillna(default)
-
     results[TARGET_COLUMN] = pd.to_numeric(results[TARGET_COLUMN], errors="coerce")
     results = results.dropna(subset=[TARGET_COLUMN])
     if results.empty:
@@ -49,17 +41,12 @@ def generate_train_validation_gap_targets(
     group_columns = [
         "dataset",
         "model",
-        "fraction",
-        "max_trace_length",
-        "entropy_sampling",
-        "output_suffix",
+        "learning_rate",
+        "batch_size",
     ]
     targets = (
         results.groupby(group_columns, dropna=False, as_index=False)
-        .agg(
-            train_validation_gap=(TARGET_COLUMN, "mean"),
-            run_count=(TARGET_COLUMN, "count"),
-        )
+        .agg(train_validation_gap=(TARGET_COLUMN, "mean"))
     )
 
     output_dir = Path(output_dir)

@@ -1,68 +1,17 @@
 {
-    "parameter": {
-        "parallel_gpus": 3,
-        "gpu_ids": [0,1,2],
-        "batch_size": 4,
-        "learning_rate": 0.001,
-        "epochs": 100,
-        "dropout_rate": 0.1,
-        "fraction_seed_base": 42,
-        "max_trace_length": 0,
-        "test_size": 0.1,
-        "val_size": 0.1
-    },
-
-    "runs": [
-        
-        {
-            "dataset": "bpi12",
-            "fractions": [
-                0.01
-            ],
-            "max_trace_lengths": [
-                0
-            ],
-            "models": [
-                "transformer"
-            ]
-
-        },
-        {
-            "dataset": "bpi17",
-            "fractions": [
-                0.01
-            ],
-            "max_trace_lengths": [
-                0
-            ],
-            "models": [
-                "transformer"
-            ]
-        },
-        {
-            "dataset": "hospitalbilling",
-            "fractions": [
-                0.01
-            ],
-            "max_trace_lengths": [
-                0
-            ],
-            "models": [
-                "transformer"
-            ]
-        },
-        {
-            "dataset": "sepsis",
-            "fractions": [
-                0.01
-            ],
-            "max_trace_lengths": [
-                0
-            ],
-            "models": [
-                "transformer"
-            ]
-        }
-    ]
-
+  "datasets": [
+    "bpi12",
+    "bpi17",
+    "hospitalbilling",
+    "sepsis"
+  ],
+  "models": [
+    "transformer"
+  ],
+  "learning_rate": [
+    0.001
+  ],
+  "batch_size": [
+    4
+  ]
 }

@@ -25,30 +25,32 @@ pip install -r requirements.txt
 
 ## Quick Start
 
-### 1. Prepare Your Dataset
+### 1. Add Your Dataset
 
-Process raw event logs into training-ready format:
+Put each raw XES event log directly in `data/`. The filename (without
+`.xes`) must match the dataset name in `training_config.json`, for example:
 
 ```bash
-python src/data_processing.py \
-    --dataset sepsis \
-    --raw_log_file ./src/datasets/sepsis.csv \
-    --task next_activity \
-    --config_file ./src/datasets/config_sepsis.json
+data/
+  bpi12.xes
+  bpi17.xes
 ```
+
+`main.py` reads and preprocesses these XES files directly; no `xes2csv.py`
+conversion is needed. Existing `data/<dataset>.csv` files remain supported
+for compatibility, but a matching `.xes` file takes precedence.
 
 ### 2. Train Models
 
-Run experiments with automated parallel processing over multiple GPUs:
+Configure the Cartesian product of datasets, model variants, learning rates,
+and batch sizes in `training_config.json`, then run:
 
 ```bash
-python runs.py \
-    --dataset sepsis \
-    --runs 8 \
-    --batch_size 32 \
-    --epochs 15 \
-    --parallel 4
+python main.py
 ```
+
+GPU devices are detected automatically. Configurations run in parallel across
+available GPUs; dropout is disabled and training uses the complete traces.
 
 ### 3. Analyze Results
 

@@ -39,75 +39,21 @@ RENAME_MATHEMATICAL_NOTATION = {
 }
 
 
-def _training_split_path(results_root: Path, result_config: pd.Series) -> Path:
-    dataset = str(result_config["dataset"])
-    model = str(result_config["model"])
-    fraction = float(result_config["fraction"])
-    output_suffix = str(result_config.get("output_suffix", "") or "")
-
-    fraction_label = f"_frac{fraction:.5f}" if fraction < 1.0 else ""
-    base_path = (
-        results_root
-        / dataset
-        / f"split_train_{model}{fraction_label}{output_suffix}.csv"
-    )
-    if base_path.exists():
-        return base_path
-    raise FileNotFoundError(
-        f"Training split for dataset={dataset}, model={model}, "
-        f"fraction={fraction} not found at {base_path}."
-    )
-
-
-def _training_split_features(split_path: Path, max_trace_length: int) -> dict:
-    split_df = pd.read_csv(split_path, usecols=["case_id", "prefix"])
-    case_traces = split_df.groupby("case_id", sort=False)["prefix"].agg(
-        lambda prefixes: max(
-            (str(prefix) for prefix in prefixes.dropna()),
-            key=lambda prefix: len(prefix.split()),
-            default="",
-        )
-    )
-    if max_trace_length > 0:
-        case_traces = case_traces.map(
-            lambda trace: " ".join(trace.split()[-max_trace_length:])
-        )
-    case_traces = case_traces[case_traces.str.len() > 0]
-    if case_traces.empty:
-        raise ValueError(f"Training split has no cases: {split_path}")
-
-    trace_lengths = case_traces.map(lambda trace: len(trace.split()))
-    variant_counts = case_traces.value_counts()
-    variant_probabilities = variant_counts / variant_counts.sum()
-    trace_entropy = float(
-        -(variant_probabilities * np.log2(variant_probabilities)).sum()
-    )
-    activities = {
-        activity
-        for trace in case_traces
-        for activity in trace.split()
-    }
-    nr_cases = int(len(case_traces))
-    nr_variants = int(case_traces.nunique())
-
-    return {
-        "nr_cases": nr_cases,
-        "nr_distinct_activities": len(activities),
-        "nr_variants": nr_variants,
-        "relative_nr_variants": nr_variants / nr_cases,
-        "max_actual_trace_length": int(trace_lengths.max()),
-        "mean_trace_length": float(trace_lengths.mean()),
-        "trace_entropy": trace_entropy,
-    }
-
-
 def build_feature_dataset(results_csv: str | Path, datasets) -> pd.DataFrame:
     results = pd.read_csv(results_csv)
     required_columns = {
         "dataset",
         "model",
-        "fraction",
+        "learning_rate",
+        "batch_size",
         "model_parameters",
+        "nr_cases",
+        "nr_distinct_activities",
+        "nr_variants",
+        "relative_nr_variants",
+        "mean_trace_length",
+        "trace_entropy",
+        "variant_entropy",
         TARGET_COLUMN,
     }
     missing_columns = required_columns.difference(results.columns)
@@ -117,64 +63,49 @@ def build_feature_dataset(results_csv: str | Path, datasets) -> pd.DataFrame:
             f"{sorted(missing_columns)}"
         )
 
-    for column, default in (
-        ("max_trace_length", 0),
-        ("entropy_sampling", "full"),
-        ("output_suffix", ""),
-    ):
-        if column not in results.columns:
-            results[column] = default
-        results[column] = results[column].fillna(default)
-
-    results["fraction"] = pd.to_numeric(results["fraction"], errors="coerce")
-    results["max_trace_length"] = pd.to_numeric(
-        results["max_trace_length"],
-        errors="coerce",
-    ).fillna(0).astype(int)
-    results[TARGET_COLUMN] = pd.to_numeric(results[TARGET_COLUMN], errors="coerce")
-    results["model_parameters"] = pd.to_numeric(
-        results["model_parameters"],
-        errors="coerce",
-    )
     selected_results = results.loc[results["dataset"].isin(datasets)].copy()
     if selected_results.empty:
         raise ValueError(
             f"No result rows found for datasets: {sorted(datasets)}"
         )
-    if selected_results[[TARGET_COLUMN, "model_parameters"]].isna().any().any():
+    numeric_columns = [
+        "learning_rate",
+        "batch_size",
+        "model_parameters",
+        "nr_cases",
+        "nr_distinct_activities",
+        "nr_variants",
+        "relative_nr_variants",
+        "mean_trace_length",
+        "trace_entropy",
+        "variant_entropy",
+        TARGET_COLUMN,
+    ]
+    selected_results[numeric_columns] = selected_results[numeric_columns].apply(
+        pd.to_numeric,
+        errors="coerce",
+    )
+    selected_results = selected_results.dropna(subset=numeric_columns)
+    if selected_results.empty:
         raise ValueError(
-            "Selected result rows contain missing train-validation gaps or "
-            "model parameter counts."
+            "Selected result rows contain no complete training metrics."
         )
 
     group_columns = [
         "dataset",
         "model",
-        "fraction",
-        "max_trace_length",
-        "entropy_sampling",
-        "output_suffix",
+        "learning_rate",
+        "batch_size",
     ]
-    feature_rows = []
-    for _, result_group in selected_results.groupby(
+    aggregate_columns = [
+        column for column in numeric_columns if column not in group_columns
+    ]
+    return selected_results.groupby(
         group_columns,
+        as_index=False,
         dropna=False,
         sort=False,
-    ):
-        config = result_group.iloc[0]
-        split_path = _training_split_path(Path(results_csv).parent, config)
-        feature_row = _training_split_features(
-            split_path,
-            max_trace_length=int(config["max_trace_length"]),
-        )
-        feature_row.update({
-            "fraction": float(config["fraction"]),
-            "model_parameters": float(result_group["model_parameters"].mean()),
-            TARGET_COLUMN: float(result_group[TARGET_COLUMN].mean()),
-        })
-        feature_rows.append(feature_row)
-
-    return pd.DataFrame(feature_rows)
+    )[aggregate_columns].mean()
 
 
 def _add_derived_features(
@@ -183,9 +114,7 @@ def _add_derived_features(
     pca: PCA | None = None,
 ):
     df = df.copy()
-    df["feature_space"] = (
-        df["max_actual_trace_length"] * df["nr_distinct_activities"]
-    )
+    df["feature_space"] = df["mean_trace_length"] * df["nr_distinct_activities"]
 
     if LOGARITHMIC_FEATURES:
         df["feature_space"] = np.log1p(df["feature_space"])

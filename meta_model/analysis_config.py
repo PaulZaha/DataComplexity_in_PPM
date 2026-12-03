@@ -23,11 +23,6 @@ CONFIG = {
                   'hospitalbilling': ['0.00375', '0.00500', '0.01250', '0.02500', '0.03750',
                                       '0.05000', '0.06250', '0.07500', '0.08750', '0.10000',
                                       '0.15000']},
-    'mtls': {'bpi12': ['0'],
-             'trafficfine': ['0'],
-             'bpi17': ['0'],
-             'sepsis': ['0'],
-             'hospitalbilling': ['0']},
     'samples': {'bpi12': ['sample_1', 'sample_2', 'sample_3', 'sample_4', 'sample_5',
                              'sample_6', 'sample_7', 'sample_8', 'sample_9', 'sample_10'],
                   'trafficfine': ['sample_1', 'sample_2', 'sample_3', 'sample_4', 'sample_5',
@@ -46,9 +41,9 @@ META_EVALUATION_DATASET = "bpi12"
 DATASETS = ['trafficfine', 'bpi17', 'sepsis', 'bpi12', 'hospitalbilling']
 
 BASE_INFORMATION_COLUMNS = [
-    'fraction', 'nr_cases', 'nr_distinct_activities', 'nr_variants',
-    'relative_nr_variants', 'max_actual_trace_length', 'mean_trace_length',
-    'trace_entropy', 'model_parameters'
+    'learning_rate', 'batch_size', 'nr_cases', 'nr_distinct_activities',
+    'nr_variants', 'relative_nr_variants', 'mean_trace_length',
+    'trace_entropy', 'variant_entropy', 'model_parameters'
 ]
 
 MODEL_TYPES_EVALUATION = [
@@ -57,7 +52,8 @@ MODEL_TYPES_EVALUATION = [
     ]
 
 META_MODEL_DEFAULT_FEATURES = [
-    'nr_cases', 'model_parameters', 'feature_space', 'dataset_complexity_pca'
+    'learning_rate', 'batch_size', 'nr_cases', 'model_parameters',
+    'feature_space', 'dataset_complexity_pca'
 ]
 
 META_MODEL_FEATURES_TO_DROP = []
@@ -65,10 +61,10 @@ META_MODEL_FEATURES_TO_DROP = []
 META_MODEL_COLS_TO_DROP = [
     column for column in BASE_INFORMATION_COLUMNS
     if column not in META_MODEL_DEFAULT_FEATURES
-] + META_MODEL_FEATURES_TO_DROP
+] + ['model'] + META_MODEL_FEATURES_TO_DROP
 
 COLS_FOR_PCA = [
-    'nr_variants', 'mean_trace_length', 'trace_entropy'
+    'nr_variants', 'mean_trace_length', 'trace_entropy', 'variant_entropy'
 ]
 
 LOGARITHMIC_FEATURES = True

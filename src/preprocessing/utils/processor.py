@@ -1,5 +1,6 @@
 import os
 import json
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import datetime
@@ -47,15 +48,22 @@ class LogsDataProcessor:
         Returns:
             pd.DataFrame: Normalized event log with standardized columns
         """
-        df = pd.read_csv(self._filepath)
+        if Path(self._filepath).suffix.lower() == ".xes":
+            import pm4py
+
+            event_log = pm4py.read_xes(str(self._filepath))
+            df = pm4py.convert_to_dataframe(event_log)
+        else:
+            df = pd.read_csv(self._filepath)
         df = df[self._org_columns]
         df.columns = ["case:concept:name", 
             "concept:name", "time:timestamp"]
         df["concept:name"] = df["concept:name"].str.lower()
         df["concept:name"] = df["concept:name"].str.replace(" ", "-")
-        df["time:timestamp"] = df["time:timestamp"].str.replace("/", "-")
         df["time:timestamp"] = pd.to_datetime(
-                                                df["time:timestamp"],
+                                                df["time:timestamp"]
+                                                .astype("string")
+                                                .str.replace("/", "-", regex=False),
                                                 format="ISO8601",
                                                 utc=True
                                             ).dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -84,6 +92,8 @@ class LogsDataProcessor:
         code_activity_normal = dict({"y_word_dict": dict(zip(activities, range(len(activities))))})
 
         coded_activity.update(code_activity_normal)
+        coded_activity["source_file"] = os.path.basename(self._filepath)
+        coded_activity["source_mtime_ns"] = os.stat(self._filepath).st_mtime_ns
         coded_json = json.dumps(coded_activity)
         with open(f"{self._dir_path}/metadata.json", "w") as metadata_file:
             metadata_file.write(coded_json)
