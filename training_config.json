@@ -1,8 +1,12 @@
 {
   "models": [
-    "transformer",
-    "lstm",
-    "rnn"
+    "transformerxtiny",
+    "transformertiny",
+    "transformerxxxsmall",
+    "transformerxxsmall",
+    "transformerxsmall",
+    "transformersmall",
+    "transformer"
   ],
   "learning_rate": [
     0.001,
@@ -15,6 +19,6 @@
     8,
     16
   ],
-  "epochs": 10,
+  "epochs": 50,
   "gpu_setup": "automatic"
 }

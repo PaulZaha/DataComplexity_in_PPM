@@ -1,4 +1,4 @@
-# Meta-Model
+# Model-size Meta-Model
 
 ## End-to-end run
 
@@ -8,33 +8,31 @@ From the repository root, run:
 uv run main.py
 ```
 
-After all configured training combinations complete, `main.py` reads
-`results/results.csv`, including the complexity metrics calculated from each
-configuration's training split. It performs leave-one-dataset-out evaluation:
-each XES dataset discovered directly in `data/` is held out once, and the
-meta-model is trained on all the other discovered datasets for that fold.
+The default `training_config.json` sweeps seven Transformer sizes for each
+configured dataset, learning rate, and batch size. `main.py` then selects the
+ideal parameter count for each dataset from the run with minimum `val_loss`;
+exact ties are resolved by choosing fewer parameters.
 
-The target is `train_validation_gap`: validation loss minus training loss at
-the epoch with the minimum validation loss. Each result row identifies one
-dataset, model, learning rate, batch size, and epoch limit. It also contains case/variant
-counts, mean trace length, mean within-trace activity entropy, and variant
-entropy, all calculated from the training split. Positive and negative gaps
-are retained. The model, evaluation metrics, predictions, and SHAP artifacts
-are written to `meta_model/outputs/leave_one_dataset_out/<dataset>/`. Combined
-out-of-fold predictions and per-dataset plus overall metrics are saved in
-`meta_model/outputs/leave_one_dataset_out/`.
+The meta-model uses training-split case counts and trace/variant complexity
+metrics to predict the selected parameter count. It is evaluated with
+leave-one-dataset-out cross-validation: each dataset is held out once, and a
+baseline that predicts the exponentiated training-fold mean of `log1p`
+parameter counts is reported alongside it. At least two datasets are
+required for this evaluation.
 
-The mean predictor baseline uses the mean target value of the same training
-rows used to fit XGBoost in each fold, excluding both the internal validation
-split and the held-out dataset. Its predictions are stored alongside the
-XGBoost predictions as `mean_predicted_train_validation_gap`; the metrics CSV
-reports `mean_predictor_mae` and `mean_predictor_r2` per dataset and overall.
-Overall metrics are calculated from the combined out-of-fold predictions.
+Artifacts are written to `meta_model/outputs/model_size_prediction/`:
 
-## Configuration
+- `ideal_model_size_targets.csv`: per-dataset features and selected target
+- `leave_one_dataset_out_predictions.csv`: out-of-fold parameter predictions,
+  selected model and training hyperparameters, validation metrics, loss regret,
+  and baseline results
+- `leave_one_dataset_out_metrics.csv`: overall prediction and model-selection
+  metrics
+- `ideal_model_size_model.joblib`: final model fitted on all available datasets
 
-The target column, feature selection, and complexity features are configured
-in `analysis_config.py`. The evaluation requires at least two discovered XES datasets, and result rows
-must have
-train-validation gaps, model parameter counts, learning-rate/batch-size values,
-and the training-split complexity metrics.
+The fitted model can be used for a new dataset with
+`predict_ideal_model_parameters`, supplying the same training-split complexity
+features used by the training pipeline. With only two datasets the evaluation is possible but has high uncertainty.
+The current dataset collection is
+small, so cross-validation metrics should be interpreted as an initial
+estimate rather than a strong generalization guarantee.

@@ -16,6 +16,7 @@ from src.preprocessing.utils.constants import Task
 
 GLOBAL_RESULTS_CSV = "./results/results.csv"
 LEGACY_DEFAULT_EPOCHS = 100
+TRAINING_VERSION = "model_size_v1"
 REMOVED_RESULT_COLUMNS = [
     "output_suffix",
     "run",
@@ -39,6 +40,9 @@ REQUIRED_RESULT_COLUMNS = {
     "trace_entropy",
     "variant_entropy",
     "train_validation_gap",
+    "model_parameters",
+    "val_loss",
+    "training_version",
 }
 
 
@@ -99,6 +103,7 @@ def read_config():
             "batch_size": int(batch_size),
             "epochs": epochs,
             "gpu_setup": gpu_setup,
+            "training_version": TRAINING_VERSION,
         }
         key = (
             combination["dataset"],
@@ -107,6 +112,7 @@ def read_config():
             combination["batch_size"],
             combination["epochs"],
             combination["gpu_setup"],
+            combination["training_version"],
         )
         if key not in seen:
             combinations.append(combination)
@@ -166,6 +172,7 @@ def _configuration_key(combination):
     return (
         f"{model}_lr{learning_rate}_bs{combination['batch_size']}"
         f"_ep{combination['epochs']}_gpu{combination['gpu_setup']}"
+        f"_run{combination['training_version']}"
     )
 
 
@@ -222,6 +229,11 @@ def _result_configuration_mask(results, combination):
         matches &= results["gpu_setup"].astype(str).eq(combination["gpu_setup"])
     elif combination["gpu_setup"] != "automatic":
         return pd.Series(False, index=results.index)
+    if "training_version" not in results.columns:
+        return pd.Series(False, index=results.index)
+    matches &= results["training_version"].astype(str).eq(
+        combination["training_version"]
+    )
     return matches
 
 
@@ -395,6 +407,7 @@ def _train_configurations_parallel(combinations):
             parameters = {
                 "epochs": combination["epochs"],
                 "gpu_setup": combination["gpu_setup"],
+                "training_version": combination["training_version"],
                 "parallel_gpus": len(gpu_ids_for_job),
                 "cpu_threads": cpu_threads,
                 "inter_op_threads": 1,
@@ -476,19 +489,15 @@ def main():
 
     _train_configurations_parallel(pending)
 
-    if len(datasets) > 1:
-        print("\nTraining and evaluating the meta-model...")
-        from meta_model.evaluation_dataset_complexity import run_meta_model_pipeline
+    print("\nPredicting ideal model sizes and evaluating the meta-model...")
+    from meta_model.model_size_prediction import run_model_size_pipeline
 
-        run_meta_model_pipeline(
-            results_csv=GLOBAL_RESULTS_CSV,
-            datasets=datasets,
-        )
-    else:
-        print(
-            "Skipping meta-model: leave-one-dataset-out evaluation requires "
-            "at least two configured datasets."
-        )
+    run_model_size_pipeline(
+        results_csv=GLOBAL_RESULTS_CSV,
+        datasets=datasets,
+        models=list(dict.fromkeys(item["model"] for item in combinations)),
+        training_version=TRAINING_VERSION,
+    )
 
 
 if __name__ == "__main__":

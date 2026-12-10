@@ -12,7 +12,6 @@ import numpy as np
 import pandas as pd
 import tensorflow as tf
 from sklearn import metrics
-from sklearn.utils.class_weight import compute_class_weight
 
 from src.models.processtransformer.models import recurrent, transformer
 
@@ -291,18 +290,6 @@ def train_and_evaluate(
         padding=padding,
     )
 
-    classes = np.unique(train_token_y)
-    class_weights = compute_class_weight(
-        "balanced",
-        classes=classes,
-        y=train_token_y,
-    )
-    class_weight_dict = dict(zip(classes.astype(int), class_weights))
-    train_sample_weights = np.asarray(
-        [class_weight_dict[int(label)] for label in train_token_y],
-        dtype=np.float32,
-    )
-
     random.seed(SEED)
     np.random.seed(SEED)
     tf.random.set_seed(SEED)
@@ -352,7 +339,7 @@ def train_and_evaluate(
     ]
 
     train_dataset = tf.data.Dataset.from_tensor_slices(
-        (train_token_x, train_token_y, train_sample_weights)
+        (train_token_x, train_token_y)
     ).shuffle(
         len(train_token_y),
         seed=SEED,
@@ -415,6 +402,7 @@ def train_and_evaluate(
         "batch_size": int(batch_size),
         "epochs": epochs,
         "gpu_setup": str(parameters.get("gpu_setup", "automatic")),
+        "training_version": str(parameters.get("training_version", "unversioned")),
         **complexity_metrics,
         "accuracy": float(accuracy),
         "precision": float(precision),

@@ -52,6 +52,15 @@ distribution are controlled by `gpu_setup` (`automatic`), then run:
 python main.py
 ```
 
+The default configuration trains seven Transformer sizes, from
+`transformerxtiny` through `transformer`, for every configured learning-rate
+and batch-size combination. Once training is complete, the pipeline chooses
+each dataset's ideal size by minimum validation loss, breaking ties in favor
+of fewer parameters. With at least three datasets, it automatically evaluates
+a complexity-based parameter-count meta-model using leave-one-dataset-out
+cross-validation. Targets, predictions, metrics, and the final fitted model
+are saved under `meta_model/outputs/model_size_prediction/`.
+
 The `models` list supports `lstm` and `rnn` (a simple RNN) alongside
 `transformer` and its variants. Both recurrent models use a masked activity
 embedding, 64 recurrent units, and predict the next activity.
