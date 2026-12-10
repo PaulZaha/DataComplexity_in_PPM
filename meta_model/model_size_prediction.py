@@ -1,57 +1,99 @@
 from collections.abc import Mapping
+import json
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.metrics import mean_absolute_error
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 
-SIZE_FEATURE_COLUMNS = [
+DATASET_FEATURE_COLUMNS = [
     "nr_cases",
+    "nr_prefix_target_pairs",
     "nr_distinct_activities",
     "nr_variants",
     "relative_nr_variants",
     "mean_trace_length",
     "trace_entropy",
+    "conditional_next_activity_entropy",
     "variant_entropy",
 ]
-LOG_FEATURE_COLUMNS = {
-    "nr_cases",
-    "nr_distinct_activities",
-    "nr_variants",
-    "mean_trace_length",
-}
-TARGET_COLUMN = "ideal_model_parameters"
+CONFIGURATION_NUMERIC_COLUMNS = [
+    "model_parameters",
+    "learning_rate",
+    "batch_size",
+    "epochs",
+]
+CONFIGURATION_CATEGORICAL_COLUMNS = ["model_family", "model"]
+MODEL_CONFIGURATION_COLUMNS = [
+    "model",
+    "learning_rate",
+    "batch_size",
+    "epochs",
+    "model_parameters",
+]
+CONFIGURATION_KEY_COLUMNS = [
+    "model",
+    "learning_rate",
+    "batch_size",
+    "epochs",
+]
+TARGET_COLUMNS = ["val_loss", "train_validation_gap"]
 OPTIONAL_RESULT_COLUMNS = [
     "accuracy",
     "precision",
     "recall",
     "fscore",
-    "train_loss",
-    "train_validation_gap",
     "best_epoch",
 ]
-OPTIONAL_METADATA_COLUMNS = ["gpu_setup"]
 DEFAULT_OUTPUT_DIR = Path(__file__).parent / "outputs" / "model_size_prediction"
 
 
-def _transform_features(frame: pd.DataFrame) -> pd.DataFrame:
-    features = frame[SIZE_FEATURE_COLUMNS].astype(float).copy()
-    for column in LOG_FEATURE_COLUMNS:
-        features[column] = np.log1p(features[column].clip(lower=0))
+def _model_family(model_name: str) -> str:
+    normalized = str(model_name).strip().lower()
+    for family in ("transformer", "lstm", "rnn", "gru"):
+        if normalized.startswith(family):
+            return family
+    return normalized
+
+
+def _configuration_features(frame: pd.DataFrame) -> pd.DataFrame:
+    features = frame[
+        DATASET_FEATURE_COLUMNS + MODEL_CONFIGURATION_COLUMNS
+    ].copy()
+    for column in (
+        "nr_cases",
+        "nr_prefix_target_pairs",
+        "nr_distinct_activities",
+        "nr_variants",
+        "mean_trace_length",
+        "model_parameters",
+        "batch_size",
+        "epochs",
+    ):
+        features[column] = np.log1p(
+            pd.to_numeric(features[column], errors="raise").clip(lower=0)
+        )
+    learning_rates = pd.to_numeric(features["learning_rate"], errors="raise")
+    if learning_rates.le(0).any():
+        raise ValueError("Learning rates must be positive.")
+    features["learning_rate"] = np.log10(learning_rates)
+    features["model"] = features["model"].astype(str)
+    features["model_family"] = features["model"].map(_model_family)
     return features
 
 
-def build_model_size_targets(
+def build_configuration_dataset(
     results_csv: str | Path,
     datasets: list[str] | None = None,
     models: list[str] | None = None,
-    training_version: str = "model_size_v1",
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+    training_version: str = "run_configuration_meta_v2",
+) -> pd.DataFrame:
     results_path = Path(results_csv)
     if not results_path.exists():
         raise FileNotFoundError(f"Training results CSV not found: {results_path}")
@@ -65,19 +107,21 @@ def build_model_size_targets(
         "epochs",
         "model_parameters",
         "val_loss",
+        "train_validation_gap",
         "training_version",
-        *SIZE_FEATURE_COLUMNS,
+        *DATASET_FEATURE_COLUMNS,
     }
     missing_columns = required_columns.difference(results.columns)
     if missing_columns:
         raise ValueError(
-            "The results CSV is missing required model-size columns: "
+            "The results CSV is missing required configuration columns: "
             f"{sorted(missing_columns)}"
         )
 
     selected = results.loc[
         results["training_version"].astype(str).eq(training_version)
     ].copy()
+    requested_datasets = None
     if datasets is not None:
         requested_datasets = list(dict.fromkeys(str(item) for item in datasets))
         selected = selected.loc[
@@ -92,332 +136,491 @@ def build_model_size_targets(
         )
 
     numeric_columns = [
-        "learning_rate",
-        "batch_size",
-        "epochs",
-        "model_parameters",
-        "val_loss",
-        *SIZE_FEATURE_COLUMNS,
+        *DATASET_FEATURE_COLUMNS,
+        *CONFIGURATION_NUMERIC_COLUMNS,
+        *TARGET_COLUMNS,
+        *[
+            column
+            for column in OPTIONAL_RESULT_COLUMNS
+            if column in selected.columns
+        ],
     ]
-    optional_numeric_columns = [
-        column for column in OPTIONAL_RESULT_COLUMNS if column in selected.columns
-    ]
-    selected[numeric_columns + optional_numeric_columns] = selected[
-        numeric_columns + optional_numeric_columns
-    ].apply(
+    selected[numeric_columns] = selected[numeric_columns].apply(
         pd.to_numeric,
         errors="coerce",
     )
     finite_rows = np.isfinite(selected[numeric_columns].to_numpy(dtype=float)).all(
         axis=1
     )
-    selected = selected.loc[
-        finite_rows & selected["model_parameters"].gt(0)
-    ].copy()
-    if selected.empty:
-        raise ValueError("No complete finite model-size results were found.")
+    if not finite_rows.all():
+        raise ValueError(
+            f"{int((~finite_rows).sum())} result rows contain missing or "
+            "non-finite model features or metrics."
+        )
+    if selected["model"].isna().any() or selected["dataset"].isna().any():
+        raise ValueError("Dataset and model names cannot be empty.")
+    invalid_rows = (
+        selected["model_parameters"].le(0)
+        | selected["learning_rate"].le(0)
+        | selected["batch_size"].le(0)
+        | selected["epochs"].le(0)
+    )
+    if invalid_rows.any():
+        raise ValueError(
+            f"{int(invalid_rows.sum())} result rows contain invalid configuration values."
+        )
 
-    if datasets is not None:
+    selected["dataset"] = selected["dataset"].astype(str)
+    selected["model"] = selected["model"].astype(str)
+    if requested_datasets is not None:
         missing_datasets = set(requested_datasets).difference(
-            selected["dataset"].astype(str).unique()
+            selected["dataset"].unique()
         )
         if missing_datasets:
             raise ValueError(
-                "No current model-size results found for datasets: "
+                "No current configuration results found for datasets: "
                 f"{sorted(missing_datasets)}"
             )
 
-    stable_sort_columns = [
-        "dataset",
-        "val_loss",
-        "model_parameters",
-        "model",
-        "learning_rate",
-        "batch_size",
-    ]
-    selected = selected.sort_values(stable_sort_columns, kind="mergesort")
-    candidates = selected.drop_duplicates(
-        subset=["dataset", "model_parameters"],
-        keep="first",
-    ).copy()
-    candidate_counts = candidates.groupby("dataset")["model_parameters"].nunique()
-    too_few_candidates = candidate_counts.loc[candidate_counts < 2].index.tolist()
-    if too_few_candidates:
-        raise ValueError(
-            "At least two distinct model sizes are required per dataset; "
-            f"insufficient results for: {sorted(too_few_candidates)}"
-        )
-
-    dataset_features = selected.groupby("dataset", as_index=False)[
-        SIZE_FEATURE_COLUMNS
-    ].mean()
-    best_candidates = candidates.sort_values(
-        ["dataset", "val_loss", "model_parameters", "model"],
+    return selected.sort_values(
+        ["dataset", *CONFIGURATION_KEY_COLUMNS],
         kind="mergesort",
-    ).drop_duplicates("dataset", keep="first")
-    targets = best_candidates[
+    ).reset_index(drop=True)
+
+
+def _new_regressor():
+    numeric_features = DATASET_FEATURE_COLUMNS + CONFIGURATION_NUMERIC_COLUMNS
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("numeric", StandardScaler(), numeric_features),
+            (
+                "categorical",
+                OneHotEncoder(handle_unknown="ignore"),
+                CONFIGURATION_CATEGORICAL_COLUMNS,
+            ),
+        ]
+    )
+    return make_pipeline(preprocessor, Ridge(alpha=1.0))
+
+
+def _predict_configuration_metrics(
+    validation_loss_model,
+    gap_model,
+    candidates: pd.DataFrame,
+) -> pd.DataFrame:
+    features = _configuration_features(candidates)
+    predictions = candidates.copy()
+    predictions["predicted_val_loss"] = np.maximum(
+        0.0,
+        validation_loss_model.predict(features),
+    )
+    predictions["predicted_train_validation_gap"] = gap_model.predict(features)
+    return predictions
+
+
+def _recommendation_order(
+    frame: pd.DataFrame,
+    score_column: str,
+) -> pd.DataFrame:
+    return frame.sort_values(
         [
-            "dataset",
-            "model",
+            score_column,
             "model_parameters",
-            "val_loss",
+            "model",
             "learning_rate",
             "batch_size",
             "epochs",
-            *[
-                column
-                for column in OPTIONAL_RESULT_COLUMNS
-                if column in best_candidates.columns
-            ],
-            *[
-                column
-                for column in OPTIONAL_METADATA_COLUMNS
-                if column in best_candidates.columns
-            ],
-        ]
-    ].rename(
-        columns={
-            "model": "ideal_model",
-            "model_parameters": TARGET_COLUMN,
-            "val_loss": "ideal_val_loss",
-            "learning_rate": "ideal_learning_rate",
-            "batch_size": "ideal_batch_size",
-            "epochs": "ideal_epochs",
-            **{
-                column: f"ideal_{column}"
-                for column in OPTIONAL_RESULT_COLUMNS
-                if column in best_candidates.columns
-            },
-            **{
-                column: f"ideal_{column}"
-                for column in OPTIONAL_METADATA_COLUMNS
-                if column in best_candidates.columns
-            },
-        }
-    )
-    targets = targets.merge(dataset_features, on="dataset", validate="one_to_one")
-    targets = targets.sort_values("dataset").reset_index(drop=True)
-    candidates = candidates.sort_values(
-        ["dataset", "model_parameters", "val_loss", "model"],
-        kind="mergesort",
-    ).reset_index(drop=True)
-    return targets, candidates
-
-
-def _new_meta_model():
-    return make_pipeline(StandardScaler(), Ridge(alpha=1.0))
-
-
-def _predict_parameters(model, features: pd.DataFrame) -> float:
-    log_prediction = float(model.predict(_transform_features(features))[0])
-    return float(np.expm1(max(0.0, log_prediction)))
-
-
-def _select_candidate(candidates: pd.DataFrame, predicted_parameters: float):
-    ranked = candidates.assign(
-        parameter_distance=(
-            candidates["model_parameters"] - predicted_parameters
-        ).abs()
-    ).sort_values(
-        ["parameter_distance", "model_parameters", "val_loss", "model"],
+        ],
         kind="mergesort",
     )
-    return ranked.iloc[0]
 
 
-def _safe_r2(actual, predicted) -> float:
-    if len(actual) < 2:
-        return float("nan")
-    return float(r2_score(actual, predicted))
+def _best_mean_configuration(training_rows: pd.DataFrame) -> pd.Series:
+    mean_scores = training_rows.groupby(
+        CONFIGURATION_KEY_COLUMNS,
+        as_index=False,
+        dropna=False,
+    ).agg(
+        mean_val_loss=("val_loss", "mean"),
+        mean_model_parameters=("model_parameters", "mean"),
+    )
+    return mean_scores.sort_values(
+        ["mean_val_loss", "mean_model_parameters", *CONFIGURATION_KEY_COLUMNS],
+        kind="mergesort",
+    ).iloc[0]
+
+
+def _matching_configuration(
+    candidates: pd.DataFrame,
+    configuration: pd.Series,
+) -> pd.Series:
+    matches = pd.Series(True, index=candidates.index)
+    for column in CONFIGURATION_KEY_COLUMNS:
+        matches &= candidates[column].eq(configuration[column])
+    matching_rows = candidates.loc[matches]
+    if matching_rows.empty:
+        raise ValueError(
+            "A leave-one-dataset-out fold is missing a configuration from the "
+            "training-fold mean baseline: "
+            f"{configuration[CONFIGURATION_KEY_COLUMNS].to_dict()}"
+        )
+    return matching_rows.sort_values(
+        ["model_parameters", "val_loss"],
+        kind="mergesort",
+    ).iloc[0]
 
 
 def run_model_size_pipeline(
     results_csv: str | Path = "./results/results.csv",
     datasets: list[str] | None = None,
     models: list[str] | None = None,
-    training_version: str = "model_size_v1",
+    training_version: str = "run_configuration_meta_v2",
     output_dir: str | Path = DEFAULT_OUTPUT_DIR,
 ) -> None:
-    targets, candidates = build_model_size_targets(
+    configurations = build_configuration_dataset(
         results_csv=results_csv,
         datasets=datasets,
         models=models,
         training_version=training_version,
     )
-    if len(targets) < 2:
+    available_datasets = configurations["dataset"].unique().tolist()
+    if len(available_datasets) < 2:
         raise ValueError(
-            "Leave-one-dataset-out model-size evaluation requires at least "
+            "Leave-one-dataset-out configuration evaluation requires at least "
             "two datasets."
         )
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
-    targets.to_csv(output_path / "ideal_model_size_targets.csv", index=False)
-    predictions = []
+    all_candidate_predictions = []
+    recommendation_rows = []
+    fold_metric_rows = []
 
-    for dataset in targets["dataset"]:
-        training_rows = targets.loc[targets["dataset"] != dataset]
-        evaluation_row = targets.loc[targets["dataset"] == dataset].iloc[0]
-        model = _new_meta_model()
-        training_features = _transform_features(training_rows)
-        training_targets = np.log1p(training_rows[TARGET_COLUMN].to_numpy())
-        model.fit(training_features, training_targets)
+    for evaluation_dataset in available_datasets:
+        training_rows = configurations.loc[
+            configurations["dataset"] != evaluation_dataset
+        ].copy()
+        test_rows = configurations.loc[
+            configurations["dataset"] == evaluation_dataset
+        ].copy()
+        validation_loss_model = _new_regressor()
+        gap_model = _new_regressor()
+        training_features = _configuration_features(training_rows)
+        validation_loss_model.fit(training_features, training_rows["val_loss"])
+        gap_model.fit(training_features, training_rows["train_validation_gap"])
 
-        evaluation_features = pd.DataFrame([evaluation_row])
-        predicted_parameters = _predict_parameters(model, evaluation_features)
-        baseline_parameters = float(np.expm1(training_targets.mean()))
-        dataset_candidates = candidates.loc[candidates["dataset"] == dataset]
-        selected_candidate = _select_candidate(
-            dataset_candidates,
-            predicted_parameters,
+        candidate_predictions = _predict_configuration_metrics(
+            validation_loss_model,
+            gap_model,
+            test_rows,
         )
-        baseline_candidate = _select_candidate(
-            dataset_candidates,
-            baseline_parameters,
-        )
-        oracle_loss = float(evaluation_row["ideal_val_loss"])
-        predictions.append({
-            "dataset": dataset,
-            "oracle_model": evaluation_row["ideal_model"],
-            "oracle_model_parameters": float(evaluation_row[TARGET_COLUMN]),
-            "oracle_val_loss": oracle_loss,
-            "oracle_learning_rate": float(evaluation_row["ideal_learning_rate"]),
-            "oracle_batch_size": int(evaluation_row["ideal_batch_size"]),
-            "oracle_epochs": int(evaluation_row["ideal_epochs"]),
-            "predicted_model_parameters": predicted_parameters,
-            "selected_model": selected_candidate["model"],
-            "selected_model_parameters": float(
-                selected_candidate["model_parameters"]
+        all_candidate_predictions.append(candidate_predictions)
+        recommended = _recommendation_order(
+            candidate_predictions,
+            "predicted_val_loss",
+        ).iloc[0]
+        oracle = _recommendation_order(test_rows, "val_loss").iloc[0]
+
+        baseline_configuration = _best_mean_configuration(training_rows)
+        baseline = _matching_configuration(test_rows, baseline_configuration)
+
+        recommendation = {
+            "dataset": evaluation_dataset,
+            "n_candidate_configurations": len(test_rows),
+            "recommended_model": recommended["model"],
+            "recommended_model_parameters": int(recommended["model_parameters"]),
+            "recommended_learning_rate": float(recommended["learning_rate"]),
+            "recommended_batch_size": int(recommended["batch_size"]),
+            "recommended_epochs": int(recommended["epochs"]),
+            "predicted_val_loss": float(recommended["predicted_val_loss"]),
+            "predicted_train_validation_gap": float(
+                recommended["predicted_train_validation_gap"]
             ),
-            "selected_val_loss": float(selected_candidate["val_loss"]),
-            "selected_learning_rate": float(selected_candidate["learning_rate"]),
-            "selected_batch_size": int(selected_candidate["batch_size"]),
-            "selected_epochs": int(selected_candidate["epochs"]),
-            "selected_loss_regret": float(selected_candidate["val_loss"] - oracle_loss),
-            "baseline_predicted_model_parameters": baseline_parameters,
-            "baseline_selected_model": baseline_candidate["model"],
-            "baseline_selected_model_parameters": float(
-                baseline_candidate["model_parameters"]
+            "observed_val_loss": float(recommended["val_loss"]),
+            "observed_train_validation_gap": float(
+                recommended["train_validation_gap"]
             ),
-            "baseline_selected_val_loss": float(baseline_candidate["val_loss"]),
-            "baseline_selected_learning_rate": float(
-                baseline_candidate["learning_rate"]
+            "oracle_model": oracle["model"],
+            "oracle_model_parameters": int(oracle["model_parameters"]),
+            "oracle_learning_rate": float(oracle["learning_rate"]),
+            "oracle_batch_size": float(oracle["batch_size"]),
+            "oracle_epochs": int(oracle["epochs"]),
+            "oracle_val_loss": float(oracle["val_loss"]),
+            "oracle_train_validation_gap": float(oracle["train_validation_gap"]),
+            "validation_loss_regret": float(
+                recommended["val_loss"] - oracle["val_loss"]
             ),
-            "baseline_selected_batch_size": int(baseline_candidate["batch_size"]),
-            "baseline_selected_epochs": int(baseline_candidate["epochs"]),
-            "baseline_loss_regret": float(
-                baseline_candidate["val_loss"] - oracle_loss
+            "baseline_model": baseline["model"],
+            "baseline_model_parameters": int(baseline["model_parameters"]),
+            "baseline_learning_rate": float(baseline["learning_rate"]),
+            "baseline_batch_size": float(baseline["batch_size"]),
+            "baseline_epochs": int(baseline["epochs"]),
+            "baseline_val_loss": float(baseline["val_loss"]),
+            "baseline_train_validation_gap": float(
+                baseline["train_validation_gap"]
             ),
-        })
+            "baseline_validation_loss_regret": float(
+                baseline["val_loss"] - oracle["val_loss"]
+            ),
+            "recommendation_matches_oracle": bool(
+                recommended[CONFIGURATION_KEY_COLUMNS].to_list()
+                == oracle[CONFIGURATION_KEY_COLUMNS].to_list()
+            ),
+        }
         for column in OPTIONAL_RESULT_COLUMNS:
-            if column in candidates.columns:
-                ideal_column = f"ideal_{column}"
-                if ideal_column in evaluation_row:
-                    predictions[-1][f"oracle_{column}"] = float(
-                        evaluation_row[ideal_column]
-                    )
-                predictions[-1][f"selected_{column}"] = float(
-                    selected_candidate[column]
+            if column in configurations.columns:
+                recommendation[f"recommended_{column}"] = float(
+                    recommended[column]
                 )
-                predictions[-1][f"baseline_selected_{column}"] = float(
-                    baseline_candidate[column]
-                )
-        for column in SIZE_FEATURE_COLUMNS:
-            predictions[-1][column] = float(evaluation_row[column])
-        for column in OPTIONAL_METADATA_COLUMNS:
-            if column in candidates.columns:
-                ideal_column = f"ideal_{column}"
-                if ideal_column in evaluation_row:
-                    predictions[-1][f"oracle_{column}"] = evaluation_row[
-                        ideal_column
-                    ]
-                predictions[-1][f"selected_{column}"] = selected_candidate[column]
-                predictions[-1][f"baseline_selected_{column}"] = (
-                    baseline_candidate[column]
-                )
+                recommendation[f"oracle_{column}"] = float(oracle[column])
+                recommendation[f"baseline_{column}"] = float(baseline[column])
+        for column in DATASET_FEATURE_COLUMNS:
+            recommendation[column] = float(recommended[column])
+        recommendation_rows.append(recommendation)
 
-    prediction_frame = pd.DataFrame(predictions)
-    prediction_frame.to_csv(
-        output_path / "leave_one_dataset_out_predictions.csv",
+        fold_metric_rows.append({
+            "evaluation_dataset": evaluation_dataset,
+            "n_candidate_configurations": len(test_rows),
+            "val_loss_mae": mean_absolute_error(
+                candidate_predictions["val_loss"],
+                candidate_predictions["predicted_val_loss"],
+            ),
+            "train_validation_gap_mae": mean_absolute_error(
+                candidate_predictions["train_validation_gap"],
+                candidate_predictions["predicted_train_validation_gap"],
+            ),
+            "recommended_val_loss": float(recommended["val_loss"]),
+            "oracle_val_loss": float(oracle["val_loss"]),
+            "validation_loss_regret": float(
+                recommended["val_loss"] - oracle["val_loss"]
+            ),
+            "baseline_val_loss": float(baseline["val_loss"]),
+            "baseline_validation_loss_regret": float(
+                baseline["val_loss"] - oracle["val_loss"]
+            ),
+            "recommended_model_parameters": int(recommended["model_parameters"]),
+            "oracle_model_parameters": int(oracle["model_parameters"]),
+        })
+
+    candidate_prediction_frame = pd.concat(
+        all_candidate_predictions,
+        ignore_index=True,
+    )
+    recommendation_frame = pd.DataFrame(recommendation_rows)
+    candidate_prediction_frame.to_csv(
+        output_path / "leave_one_dataset_out_candidate_predictions.csv",
+        index=False,
+    )
+    recommendation_frame.to_csv(
+        output_path / "leave_one_dataset_out_recommendations.csv",
         index=False,
     )
 
-    actual_parameters = prediction_frame["oracle_model_parameters"]
-    predicted_parameters = prediction_frame["predicted_model_parameters"]
-    baseline_parameters = prediction_frame["baseline_predicted_model_parameters"]
-    selected_parameter_error = (
-        prediction_frame["selected_model_parameters"] - actual_parameters
-    ).abs()
-    baseline_selected_parameter_error = (
-        prediction_frame["baseline_selected_model_parameters"] - actual_parameters
-    ).abs()
-    metrics = [{
+    overall_metrics = {
         "evaluation_dataset": "ALL",
-        "n_datasets": len(prediction_frame),
-        "parameter_mae": mean_absolute_error(
-            actual_parameters,
-            predicted_parameters,
+        "n_candidate_configurations": len(candidate_prediction_frame),
+        "val_loss_mae": mean_absolute_error(
+            candidate_prediction_frame["val_loss"],
+            candidate_prediction_frame["predicted_val_loss"],
         ),
-        "parameter_r2": _safe_r2(actual_parameters, predicted_parameters),
-        "mean_predictor_parameter_mae": mean_absolute_error(
-            actual_parameters,
-            baseline_parameters,
+        "train_validation_gap_mae": mean_absolute_error(
+            candidate_prediction_frame["train_validation_gap"],
+            candidate_prediction_frame["predicted_train_validation_gap"],
         ),
-        "mean_predictor_parameter_r2": _safe_r2(
-            actual_parameters,
-            baseline_parameters,
+        "recommended_val_loss": float(
+            recommendation_frame["observed_val_loss"].mean()
         ),
-        "selected_candidate_parameter_mae": float(selected_parameter_error.mean()),
-        "baseline_candidate_parameter_mae": float(
-            baseline_selected_parameter_error.mean()
+        "oracle_val_loss": float(recommendation_frame["oracle_val_loss"].mean()),
+        "validation_loss_regret": float(
+            recommendation_frame["validation_loss_regret"].mean()
         ),
-        "selected_validation_loss_regret": float(
-            prediction_frame["selected_loss_regret"].mean()
-        ),
+        "baseline_val_loss": float(recommendation_frame["baseline_val_loss"].mean()),
         "baseline_validation_loss_regret": float(
-            prediction_frame["baseline_loss_regret"].mean()
+            recommendation_frame["baseline_validation_loss_regret"].mean()
         ),
-    }]
-    pd.DataFrame(metrics).to_csv(
+        "recommended_model_parameters": float(
+            recommendation_frame["recommended_model_parameters"].mean()
+        ),
+        "oracle_model_parameters": float(
+            recommendation_frame["oracle_model_parameters"].mean()
+        ),
+    }
+    metrics_frame = pd.DataFrame([*fold_metric_rows, overall_metrics])
+    metrics_frame.to_csv(
         output_path / "leave_one_dataset_out_metrics.csv",
         index=False,
     )
 
-    final_model = _new_meta_model()
-    final_model.fit(
-        _transform_features(targets),
-        np.log1p(targets[TARGET_COLUMN].to_numpy()),
-    )
+    final_validation_loss_model = _new_regressor()
+    final_gap_model = _new_regressor()
+    all_features = _configuration_features(configurations)
+    final_validation_loss_model.fit(all_features, configurations["val_loss"])
+    final_gap_model.fit(all_features, configurations["train_validation_gap"])
     joblib.dump(
         {
-            "model": final_model,
-            "feature_columns": SIZE_FEATURE_COLUMNS,
+            "validation_loss_model": final_validation_loss_model,
+            "gap_model": final_gap_model,
+            "dataset_feature_columns": DATASET_FEATURE_COLUMNS,
+            "configuration_columns": MODEL_CONFIGURATION_COLUMNS,
             "training_version": training_version,
-            "training_datasets": targets["dataset"].tolist(),
+            "training_datasets": available_datasets,
         },
-        output_path / "ideal_model_size_model.joblib",
+        output_path / "configuration_meta_model.joblib",
     )
-    print(f"Model-size predictions and evaluation saved to {output_path}")
+    print(f"Configuration recommendations and evaluation saved to {output_path}")
 
 
-def predict_ideal_model_parameters(
-    features: Mapping[str, float],
-    model_path: str | Path = DEFAULT_OUTPUT_DIR / "ideal_model_size_model.joblib",
-) -> float:
-    missing_features = set(SIZE_FEATURE_COLUMNS).difference(features)
+def recommend_configuration(
+    dataset_features: Mapping[str, float],
+    candidate_configurations: pd.DataFrame,
+    model_path: str | Path = (
+        DEFAULT_OUTPUT_DIR / "configuration_meta_model.joblib"
+    ),
+) -> dict:
+    missing_features = set(DATASET_FEATURE_COLUMNS).difference(dataset_features)
     if missing_features:
         raise ValueError(
-            "Missing model-size features: "
-            f"{sorted(missing_features)}"
+            f"Missing dataset features: {sorted(missing_features)}"
         )
-    feature_frame = pd.DataFrame([{
-        column: features[column]
-        for column in SIZE_FEATURE_COLUMNS
-    }])
-    numeric_features = feature_frame.apply(pd.to_numeric, errors="coerce")
-    if not np.isfinite(numeric_features.to_numpy(dtype=float)).all():
-        raise ValueError("Model-size features must all be finite numeric values.")
+    missing_configuration_columns = set(MODEL_CONFIGURATION_COLUMNS).difference(
+        candidate_configurations.columns
+    )
+    if missing_configuration_columns:
+        raise ValueError(
+            "Candidate configurations are missing columns: "
+            f"{sorted(missing_configuration_columns)}"
+        )
+    if candidate_configurations.empty:
+        raise ValueError("At least one candidate configuration is required.")
+
+    candidates = candidate_configurations.copy()
+    for column in DATASET_FEATURE_COLUMNS:
+        candidates[column] = dataset_features[column]
+    features = _configuration_features(candidates)
+    if not np.isfinite(
+        features[DATASET_FEATURE_COLUMNS + CONFIGURATION_NUMERIC_COLUMNS]
+        .to_numpy(dtype=float)
+    ).all():
+        raise ValueError("Dataset and configuration features must be finite.")
 
     artifact = joblib.load(model_path)
-    model = artifact["model"]
-    return _predict_parameters(model, numeric_features)
+    predictions = _predict_configuration_metrics(
+        artifact["validation_loss_model"],
+        artifact["gap_model"],
+        candidates,
+    )
+    recommended = _recommendation_order(
+        predictions,
+        "predicted_val_loss",
+    ).iloc[0]
+    return {
+        "model": recommended["model"],
+        "model_parameters": int(recommended["model_parameters"]),
+        "learning_rate": float(recommended["learning_rate"]),
+        "batch_size": int(recommended["batch_size"]),
+        "epochs": int(recommended["epochs"]),
+        "predicted_val_loss": float(recommended["predicted_val_loss"]),
+        "predicted_train_validation_gap": float(
+            recommended["predicted_train_validation_gap"]
+        ),
+    }
+
+
+def build_candidate_configurations(
+    models: list[str],
+    learning_rates: list[float],
+    batch_sizes: list[int],
+    epochs: int,
+    vocab_size: int,
+    num_output: int,
+    max_case_length: int,
+) -> pd.DataFrame:
+    if min(vocab_size, num_output, max_case_length, epochs) <= 0:
+        raise ValueError(
+            "Vocabulary size, output size, prefix length, and epochs must be positive."
+        )
+    if not models or not learning_rates or not batch_sizes:
+        raise ValueError(
+            "Models, learning rates, and batch sizes must be non-empty."
+        )
+
+    from src.models.processtransformer.models import recurrent, transformer
+    from src.train import (
+        _get_recurrent_variant_config,
+        _get_transformer_variant_config,
+    )
+
+    rows = []
+    for model_name in models:
+        recurrent_variant = _get_recurrent_variant_config(model_name)
+        if recurrent_variant is not None:
+            model = recurrent.get_next_activity_model(
+                max_case_length=max_case_length,
+                vocab_size=vocab_size,
+                output_dim=num_output,
+                model_name=recurrent_variant["model_type"],
+                units=recurrent_variant["units"],
+                embed_dim=recurrent_variant["embed_dim"],
+                dense_units=recurrent_variant["dense_units"],
+            )
+        else:
+            transformer_variant = _get_transformer_variant_config(model_name)
+            model = transformer.get_next_activity_model(
+                max_case_length=max_case_length,
+                vocab_size=vocab_size,
+                output_dim=num_output,
+                embed_dim=transformer_variant["embed_dim"],
+                num_heads=transformer_variant["num_heads"],
+                ff_dim=transformer_variant["ff_dim"],
+            )
+        parameter_count = int(model.count_params())
+        del model
+
+        for learning_rate in learning_rates:
+            for batch_size in batch_sizes:
+                rows.append({
+                    "model": model_name,
+                    "model_parameters": parameter_count,
+                    "learning_rate": float(learning_rate),
+                    "batch_size": int(batch_size),
+                    "epochs": int(epochs),
+                })
+    return pd.DataFrame(rows)
+
+
+def recommend_new_dataset_configuration(
+    train_df: pd.DataFrame,
+    x_word_dict: dict,
+    y_word_dict: dict,
+    nr_train_cases: int,
+    config_path: str | Path = "training_config.json",
+    model_path: str | Path = (
+        DEFAULT_OUTPUT_DIR / "configuration_meta_model.joblib"
+    ),
+) -> dict:
+    from src.train import _get_max_case_length, _training_complexity_metrics
+
+    config_file_path = Path(config_path)
+    if not config_file_path.exists():
+        raise FileNotFoundError(f"Training configuration not found: {config_file_path}")
+    with config_file_path.open("r", encoding="utf-8") as config_file:
+        training_config = json.load(config_file)
+
+    dataset_features = _training_complexity_metrics(
+        train_df,
+        nr_train_cases=nr_train_cases,
+    )
+    candidate_configurations = build_candidate_configurations(
+        models=training_config["models"],
+        learning_rates=training_config["learning_rate"],
+        batch_sizes=training_config["batch_size"],
+        epochs=training_config["epochs"],
+        vocab_size=len(x_word_dict),
+        num_output=len(y_word_dict),
+        max_case_length=_get_max_case_length(train_df["prefix"].values),
+    )
+    return recommend_configuration(
+        dataset_features=dataset_features,
+        candidate_configurations=candidate_configurations,
+        model_path=model_path,
+    )

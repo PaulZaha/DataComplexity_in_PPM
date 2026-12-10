@@ -3,9 +3,10 @@ import json
 from pathlib import Path
 import pandas as pd
 import numpy as np
-import datetime
 from multiprocessing import  Pool
 from src.preprocessing.utils.constants import Task
+
+PREPROCESSING_VERSION = "case_split_train_vocab_v2"
 
 
 class LogsDataProcessor:
@@ -71,7 +72,7 @@ class LogsDataProcessor:
             df.sort_values(by = ["time:timestamp"], inplace = True)
         return df
 
-    def _extract_logs_metadata(self, df):
+    def _extract_logs_metadata(self, df, random_seed, train_case_count):
         """Extract and save activity vocabulary mappings.
         
         Creates two dictionaries:
@@ -89,11 +90,17 @@ class LogsDataProcessor:
         val = range(len(keys))
 
         coded_activity = dict({"x_word_dict":dict(zip(keys, val))})
-        code_activity_normal = dict({"y_word_dict": dict(zip(activities, range(len(activities))))})
-
+        target_keys = ["[UNK]", *activities]
+        code_activity_normal = dict({
+            "y_word_dict": dict(zip(target_keys, range(len(target_keys))))
+        })
         coded_activity.update(code_activity_normal)
         coded_activity["source_file"] = os.path.basename(self._filepath)
         coded_activity["source_mtime_ns"] = os.stat(self._filepath).st_mtime_ns
+        coded_activity["preprocessing_version"] = PREPROCESSING_VERSION
+        coded_activity["split_random_seed"] = int(random_seed)
+        coded_activity["train_nr_cases"] = int(train_case_count)
+        coded_activity["train_nr_events"] = int(len(df))
         coded_json = json.dumps(coded_activity)
         with open(f"{self._dir_path}/metadata.json", "w") as metadata_file:
             metadata_file.write(coded_json)
@@ -122,34 +129,99 @@ class LogsDataProcessor:
         return self._next_activity_helper_func(chunk_df)
 
     def _process_next_activity(self, df, train_list, val_list, test_list):
-        unique_cases = df["case:concept:name"].unique()
-        case_splits = np.array_split(unique_cases, self._pool)
-        payloads = [(df, split.tolist()) for split in case_splits if len(split) > 0]
+        processed_splits = []
+        if self._pool > 1:
+            pool_context = Pool(processes=self._pool)
+        else:
+            pool_context = None
 
-        with Pool(processes=self._pool) as pool:
-            processed_df = pd.concat(
-                pool.imap_unordered(self._next_activity_cases_chunk, payloads)
+        try:
+            for case_ids in (train_list, val_list, test_list):
+                split_events = df.loc[
+                    df["case:concept:name"].isin(case_ids)
+                ]
+                if split_events.empty:
+                    processed_splits.append(pd.DataFrame(
+                        columns=["case_id", "prefix", "k", "next_act"]
+                    ))
+                    continue
+
+                if pool_context is None:
+                    processed_splits.append(
+                        self._next_activity_helper_func(split_events)
+                    )
+                    continue
+
+                unique_cases = split_events["case:concept:name"].unique()
+                case_splits = np.array_split(unique_cases, self._pool)
+                payloads = [
+                    (split_events, case_split.tolist())
+                    for case_split in case_splits
+                    if len(case_split) > 0
+                ]
+                processed_splits.append(pd.concat(
+                    pool_context.imap_unordered(
+                        self._next_activity_cases_chunk,
+                        payloads,
+                    ),
+                    ignore_index=True,
+                ))
+        finally:
+            if pool_context is not None:
+                pool_context.close()
+                pool_context.join()
+
+        return tuple(processed_splits)
+
+    @staticmethod
+    def _split_case_ids(
+        case_ids,
+        train_test_ratio=0.80,
+        val_ratio=0.50,
+        random_seed=42,
+    ):
+        if not 0 < train_test_ratio < 1:
+            raise ValueError("train_test_ratio must be between 0 and 1.")
+        if not 0 < val_ratio < 1:
+            raise ValueError("val_ratio must be between 0 and 1.")
+
+        shuffled_cases = np.random.default_rng(random_seed).permutation(case_ids)
+        train_end = int(len(shuffled_cases) * train_test_ratio)
+        remainder = shuffled_cases[train_end:]
+        test_end = int(len(remainder) * val_ratio)
+        if train_end == 0 or test_end == 0 or test_end == len(remainder):
+            raise ValueError(
+                "The dataset does not contain enough cases for non-empty "
+                "train, validation, and test splits with these ratios."
             )
-        train_df = processed_df[processed_df["case_id"].isin(train_list)]
-        val_df = processed_df[processed_df["case_id"].isin(val_list)]
-        test_df = processed_df[processed_df["case_id"].isin(test_list)]
+        return (
+            shuffled_cases[:train_end],
+            remainder[test_end:],
+            remainder[:test_end],
+        )
 
-        return train_df, val_df, test_df
 
-
-    def process_logs(self, 
-                     task, 
-                     sort_temporally = False, 
-                     train_test_ratio = 0.80,
-                     val_ratio = 0.50
-                     ):
+    def process_logs(
+        self,
+        task,
+        sort_temporally=False,
+        train_test_ratio=0.80,
+        val_ratio=0.50,
+        random_seed=42,
+    ):
         df = self._load_df(sort_temporally)
-        self._extract_logs_metadata(df)
-        train_test_ratio = int(abs(df["case:concept:name"].nunique()*train_test_ratio))
-        train_list = df["case:concept:name"].unique()[:train_test_ratio]
-        test_list = df["case:concept:name"].unique()[train_test_ratio:]
-        val_list = test_list[int(len(test_list)*val_ratio):]
-        test_list = test_list[:int(len(test_list)*val_ratio)]
+        train_list, val_list, test_list = self._split_case_ids(
+            df["case:concept:name"].drop_duplicates().to_numpy(),
+            train_test_ratio=train_test_ratio,
+            val_ratio=val_ratio,
+            random_seed=random_seed,
+        )
+        train_events = df.loc[df["case:concept:name"].isin(train_list)]
+        self._extract_logs_metadata(
+            train_events,
+            random_seed,
+            train_case_count=len(train_list),
+        )
         if task == Task.NEXT_ACTIVITY:
             train_df, val_df, test_df = self._process_next_activity(df,
                                                             train_list=train_list,

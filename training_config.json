@@ -6,7 +6,15 @@
     "transformerxxsmall",
     "transformerxsmall",
     "transformersmall",
-    "transformer"
+    "transformer",
+    "lstm16",
+    "lstm32",
+    "lstm64",
+    "lstm128",
+    "rnn16",
+    "rnn32",
+    "rnn64",
+    "rnn128"
   ],
   "learning_rate": [
     0.001,

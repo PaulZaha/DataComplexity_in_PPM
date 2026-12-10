@@ -89,6 +89,32 @@ def _get_transformer_variant_config(model_name: str):
     return variant_configs[normalized]
 
 
+def _get_recurrent_variant_config(model_name: str):
+    normalized = _normalize_model_name(model_name)
+    recurrent_types = ("lstm", "rnn")
+    supported_units = (16, 32, 64, 128)
+    for model_type in recurrent_types:
+        if normalized == model_type:
+            units = 64
+        elif normalized.startswith(model_type):
+            try:
+                units = int(normalized[len(model_type):])
+            except ValueError:
+                continue
+            if units not in supported_units:
+                raise ValueError(f"Unknown recurrent model size: {model_name}")
+        else:
+            continue
+
+        return {
+            "model_type": model_type,
+            "units": units,
+            "embed_dim": 36 * units // 64,
+            "dense_units": units,
+        }
+    return None
+
+
 def _build_distribution_strategy(max_gpus: int):
     gpus = tf.config.list_physical_devices("GPU")
     if not gpus or max_gpus <= 0:
@@ -153,18 +179,46 @@ def _compute_trace_entropy(trace: str) -> float:
     return float(-np.sum(probabilities * np.log2(probabilities)))
 
 
-def _training_complexity_metrics(train_df: pd.DataFrame) -> dict:
+def _training_complexity_metrics(
+    train_df: pd.DataFrame,
+    nr_train_cases: int | None = None,
+) -> dict:
     case_traces = _case_traces_from_split(train_df)
     if case_traces.empty:
         raise ValueError("Training split has no non-empty case traces.")
+    observed_cases = len(case_traces)
+    if nr_train_cases is not None and nr_train_cases < observed_cases:
+        raise ValueError(
+            "nr_train_cases cannot be lower than the number of cases with "
+            "prefix-target pairs."
+        )
 
     variant_counts = case_traces.value_counts()
     variant_probabilities = variant_counts / variant_counts.sum()
     trace_lengths = case_traces.map(lambda trace: len(trace.split()))
     nr_variants = int(case_traces.nunique())
+    current_activities = train_df["prefix"].astype(str).str.split().str[-1]
+    transitions = pd.DataFrame({
+        "current_activity": current_activities.to_numpy(),
+        "next_activity": train_df["next_act"].astype(str).to_numpy(),
+    }).groupby(
+        ["current_activity", "next_activity"],
+        sort=False,
+    ).size()
+    transition_totals = transitions.groupby(level=0).transform("sum")
+    transition_probabilities = transitions / transition_totals
+    conditional_entropies = -(
+        transition_probabilities * np.log2(transition_probabilities)
+    ).groupby(level=0).sum()
+    activity_weights = transition_totals.groupby(level=0).first()
+    conditional_next_activity_entropy = float(np.average(
+        conditional_entropies.to_numpy(dtype=float),
+        weights=activity_weights.to_numpy(dtype=float),
+    ))
 
     return {
-        "nr_cases": int(len(case_traces)),
+        "nr_cases": int(nr_train_cases or observed_cases),
+        "nr_prefix_target_pairs": int(len(train_df)),
         "nr_distinct_activities": len({
             activity
             for trace in case_traces
@@ -174,6 +228,7 @@ def _training_complexity_metrics(train_df: pd.DataFrame) -> dict:
         "relative_nr_variants": float(nr_variants / len(case_traces)),
         "mean_trace_length": float(trace_lengths.mean()),
         "trace_entropy": float(case_traces.map(_compute_trace_entropy).mean()),
+        "conditional_next_activity_entropy": conditional_next_activity_entropy,
         "variant_entropy": float(
             -(variant_probabilities * np.log2(variant_probabilities)).sum()
         ),
@@ -266,14 +321,17 @@ def train_and_evaluate(
         strategy_gpu_count,
     )
     epochs = int(parameters.get("epochs", 100))
-    complexity_metrics = _training_complexity_metrics(train_df)
+    complexity_metrics = _training_complexity_metrics(
+        train_df,
+        nr_train_cases=parameters.get("nr_train_cases"),
+    )
     print(
         f"Training {dataset_name}/{model_name} with "
         f"{complexity_metrics['nr_cases']} train cases"
     )
 
-    normalized_model = _normalize_model_name(model_name)
-    padding = "post" if normalized_model in ("lstm", "rnn") else "pre"
+    recurrent_variant = _get_recurrent_variant_config(model_name)
+    padding = "post" if recurrent_variant is not None else "pre"
     max_case_length = _get_max_case_length(train_df["prefix"].values)
     train_token_x, train_token_y = _prepare_data_next_activity(
         train_df,
@@ -289,17 +347,24 @@ def train_and_evaluate(
         max_case_length,
         padding=padding,
     )
+    if not len(val_token_y):
+        raise ValueError(
+            "Validation tokens are required to select and evaluate the best checkpoint."
+        )
 
     random.seed(SEED)
     np.random.seed(SEED)
     tf.random.set_seed(SEED)
     with strategy.scope():
-        if normalized_model in ("lstm", "rnn"):
+        if recurrent_variant is not None:
             model = recurrent.get_next_activity_model(
                 max_case_length=max_case_length,
                 vocab_size=vocab_size,
                 output_dim=num_output,
-                model_name=normalized_model,
+                model_name=recurrent_variant["model_type"],
+                units=recurrent_variant["units"],
+                embed_dim=recurrent_variant["embed_dim"],
+                dense_units=recurrent_variant["dense_units"],
             )
         else:
             variant = _get_transformer_variant_config(model_name)
@@ -322,7 +387,7 @@ def train_and_evaluate(
         f"Using model '{model_name}' with "
         f"{model_parameter_count} parameters"
     )
-    monitor_metric = "val_loss" if len(val_token_y) else "loss"
+    monitor_metric = "val_loss"
     callbacks = [
         tf.keras.callbacks.EarlyStopping(
             monitor=monitor_metric,
@@ -350,24 +415,29 @@ def train_and_evaluate(
     ).prefetch(
         tf.data.AUTOTUNE
     )
+    train_evaluation_dataset = tf.data.Dataset.from_tensor_slices(
+        (train_token_x, train_token_y)
+    ).batch(
+        effective_batch_size,
+        drop_remainder=False,
+    ).prefetch(
+        tf.data.AUTOTUNE
+    )
     fit_kwargs = {
         "x": train_dataset,
         "epochs": epochs,
         "verbose": 2,
         "callbacks": callbacks,
     }
-    if len(val_token_y):
-        val_dataset = tf.data.Dataset.from_tensor_slices(
-            (val_token_x, val_token_y)
-        ).batch(
-            effective_batch_size,
-            drop_remainder=False,
-        ).prefetch(
-            tf.data.AUTOTUNE
-        )
-        fit_kwargs["validation_data"] = val_dataset
-    else:
-        print("Validation tokens are empty; fitting without validation_data.")
+    val_dataset = tf.data.Dataset.from_tensor_slices(
+        (val_token_x, val_token_y)
+    ).batch(
+        effective_batch_size,
+        drop_remainder=False,
+    ).prefetch(
+        tf.data.AUTOTUNE
+    )
+    fit_kwargs["validation_data"] = val_dataset
 
     history = model.fit(**fit_kwargs)
     test_token_x, test_token_y = _prepare_data_next_activity(
@@ -392,9 +462,22 @@ def train_and_evaluate(
 
     train_losses = history.history.get("loss", [])
     val_losses = history.history.get("val_loss", [])
-    best_epoch, best_train_loss, best_val_loss, train_validation_gap = (
+    best_epoch, _, _, _ = (
         _best_validation_epoch_metrics(train_losses, val_losses)
     )
+    checkpoint_train_evaluation = model.evaluate(
+        train_evaluation_dataset,
+        verbose=0,
+        return_dict=True,
+    )
+    checkpoint_val_evaluation = model.evaluate(
+        val_dataset,
+        verbose=0,
+        return_dict=True,
+    )
+    best_train_loss = float(checkpoint_train_evaluation["loss"])
+    best_val_loss = float(checkpoint_val_evaluation["loss"])
+    train_validation_gap = best_val_loss - best_train_loss
     result = {
         "dataset": dataset_name,
         "model": model_name,
@@ -445,14 +528,25 @@ def _prepare_data_next_activity(
     padding="pre",
 ):
     """Prepare full, untruncated prefixes for next-activity prediction."""
-    token_x = [
-        [x_word_dict[token] for token in str(prefix).split()]
-        for prefix in df["prefix"].values
-    ]
-    token_y = np.asarray(
-        [y_word_dict[label] for label in df["next_act"].values],
-        dtype=np.int32,
-    )
+    unknown_x_id = x_word_dict.get("[UNK]")
+    unknown_y_id = y_word_dict.get("[UNK]")
+    token_x = []
+    for prefix in df["prefix"].values:
+        encoded_prefix = []
+        for token in str(prefix).split():
+            token_id = x_word_dict.get(token, unknown_x_id)
+            if token_id is None:
+                raise KeyError(f"Unknown input activity without [UNK] token: {token}")
+            encoded_prefix.append(token_id)
+        token_x.append(encoded_prefix)
+
+    token_y = []
+    for label in df["next_act"].values:
+        label_id = y_word_dict.get(label, unknown_y_id)
+        if label_id is None:
+            raise KeyError(f"Unknown target activity without [UNK] class: {label}")
+        token_y.append(label_id)
+    token_y = np.asarray(token_y, dtype=np.int32)
     token_x = tf.keras.preprocessing.sequence.pad_sequences(
         token_x,
         maxlen=max_case_length,

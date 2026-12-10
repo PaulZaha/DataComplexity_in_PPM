@@ -6,106 +6,163 @@ import numpy as np
 import pandas as pd
 
 from meta_model.model_size_prediction import (
-    build_model_size_targets,
-    predict_ideal_model_parameters,
+    build_candidate_configurations,
+    build_configuration_dataset,
+    recommend_configuration,
     run_model_size_pipeline,
 )
 
 
+DATASET_FEATURES = {
+    "nr_cases": 100,
+    "nr_prefix_target_pairs": 500,
+    "nr_distinct_activities": 5,
+    "nr_variants": 20,
+    "relative_nr_variants": 0.2,
+    "mean_trace_length": 4.0,
+    "trace_entropy": 1.0,
+    "conditional_next_activity_entropy": 0.7,
+    "variant_entropy": 2.0,
+}
+
+
 def _result_rows():
     rows = []
-    for index, dataset in enumerate(("alpha", "beta", "gamma")):
+    model_parameters = {
+        "transformerxtiny": 100,
+        "transformer": 500,
+        "lstm16": 300,
+        "rnn16": 200,
+    }
+    for dataset_index, dataset in enumerate(("alpha", "beta", "gamma")):
         features = {
-            "nr_cases": 100 + index * 100,
-            "nr_distinct_activities": 5 + index,
-            "nr_variants": 20 + index * 10,
-            "relative_nr_variants": 0.2 + index * 0.1,
-            "mean_trace_length": 4.0 + index,
-            "trace_entropy": 1.0 + index * 0.2,
-            "variant_entropy": 2.0 + index * 0.3,
+            **DATASET_FEATURES,
+            "nr_cases": 100 + dataset_index * 100,
+            "nr_prefix_target_pairs": 500 + dataset_index * 250,
+            "nr_distinct_activities": 5 + dataset_index,
+            "nr_variants": 20 + dataset_index * 10,
+            "mean_trace_length": 4.0 + dataset_index,
         }
-        small_loss = 0.2 if dataset == "alpha" else 0.8 - index * 0.1
-        large_loss = 0.2 if dataset == "alpha" else small_loss - 0.2
-        for model, parameters, val_loss in (
-            ("transformerxtiny", 100 + index * 10, small_loss),
-            ("transformer", 500 + index * 10, large_loss),
+        for model_index, (model, parameter_count) in enumerate(
+            model_parameters.items()
         ):
-            rows.append({
-                "dataset": dataset,
-                "model": model,
-                "learning_rate": 0.001,
-                "batch_size": 8,
-                "epochs": 10,
-                "model_parameters": parameters,
-                "val_loss": val_loss,
-                "training_version": "model_size_v1",
-                "accuracy": 0.75,
-                "precision": 0.76,
-                "recall": 0.75,
-                "fscore": 0.74,
-                "train_loss": val_loss + 0.1,
-                "train_validation_gap": -0.1,
-                "best_epoch": 4,
-                **features,
-            })
+            for learning_rate_index, learning_rate in enumerate((0.001, 0.0001)):
+                for batch_index, batch_size in enumerate((8, 16)):
+                    val_loss = (
+                        0.5
+                        + model_index * 0.1
+                        + dataset_index * 0.05
+                        + learning_rate_index * 0.02
+                        + batch_index * 0.01
+                    )
+                    rows.append({
+                        "dataset": dataset,
+                        "model": model,
+                        "learning_rate": learning_rate,
+                        "batch_size": batch_size,
+                        "epochs": 10,
+                        "model_parameters": parameter_count + dataset_index * 10,
+                        "val_loss": val_loss,
+                        "train_validation_gap": -0.1 + model_index * 0.01,
+                        "training_version": "run_configuration_meta_v2",
+                        "accuracy": 0.75 - model_index * 0.01,
+                        "precision": 0.76,
+                        "recall": 0.75,
+                        "fscore": 0.74 - model_index * 0.01,
+                        "best_epoch": 4,
+                        **features,
+                    })
     return pd.DataFrame(rows)
 
 
-class ModelSizePredictionTests(unittest.TestCase):
-    def test_selects_minimum_validation_loss_and_smaller_tie(self):
+class ConfigurationMetaModelTests(unittest.TestCase):
+    def test_builds_sized_candidates_with_exact_parameter_counts(self):
+        candidates = build_candidate_configurations(
+            models=["lstm16", "transformerxtiny"],
+            learning_rates=[0.001],
+            batch_sizes=[8],
+            epochs=10,
+            vocab_size=10,
+            num_output=5,
+            max_case_length=6,
+        )
+
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(candidates["model_parameters"].gt(0).all())
+        self.assertNotEqual(
+            candidates.loc[0, "model_parameters"],
+            candidates.loc[1, "model_parameters"],
+        )
+
+    def test_dataset_keeps_every_configuration_as_a_training_row(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             results_path = Path(temporary_directory) / "results.csv"
             _result_rows().to_csv(results_path, index=False)
 
-            targets, _ = build_model_size_targets(
+            configurations = build_configuration_dataset(
                 results_path,
                 datasets=["alpha", "beta", "gamma"],
-                models=["transformerxtiny", "transformer"],
             )
 
-        alpha = targets.loc[targets["dataset"] == "alpha"].iloc[0]
-        beta = targets.loc[targets["dataset"] == "beta"].iloc[0]
-        self.assertEqual(alpha["ideal_model_parameters"], 100)
-        self.assertEqual(alpha["ideal_model"], "transformerxtiny")
-        self.assertEqual(beta["ideal_model_parameters"], 510)
+        self.assertEqual(len(configurations), 3 * 4 * 2 * 2)
+        self.assertEqual(configurations["dataset"].nunique(), 3)
+        self.assertEqual(configurations["model"].nunique(), 4)
+        self.assertIn("conditional_next_activity_entropy", configurations.columns)
+        self.assertIn("nr_prefix_target_pairs", configurations.columns)
 
-    def test_pipeline_evaluates_and_saves_predictor(self):
+    def test_pipeline_evaluates_recommendations_and_saves_predictor(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
             results_path = temporary_path / "results.csv"
-            output_path = temporary_path / "model_size"
-            _result_rows().to_csv(results_path, index=False)
+            output_path = temporary_path / "configuration_meta"
+            source_rows = _result_rows()
+            source_rows.to_csv(results_path, index=False)
 
             run_model_size_pipeline(
                 results_csv=results_path,
                 datasets=["alpha", "beta", "gamma"],
-                models=["transformerxtiny", "transformer"],
+                models=["transformerxtiny", "transformer", "lstm16", "rnn16"],
                 output_dir=output_path,
             )
 
-            predictions = pd.read_csv(
-                output_path / "leave_one_dataset_out_predictions.csv"
+            candidate_predictions = pd.read_csv(
+                output_path / "leave_one_dataset_out_candidate_predictions.csv"
+            )
+            recommendations = pd.read_csv(
+                output_path / "leave_one_dataset_out_recommendations.csv"
             )
             metrics = pd.read_csv(
                 output_path / "leave_one_dataset_out_metrics.csv"
             )
-            targets = pd.read_csv(output_path / "ideal_model_size_targets.csv")
-            model_path = output_path / "ideal_model_size_model.joblib"
-            features = targets.iloc[0].to_dict()
-            predicted_parameters = predict_ideal_model_parameters(
-                features,
+            model_path = output_path / "configuration_meta_model.joblib"
+
+            new_dataset_candidates = source_rows.loc[
+                source_rows["dataset"] == "alpha",
+                [
+                    "model",
+                    "learning_rate",
+                    "batch_size",
+                    "epochs",
+                    "model_parameters",
+                ],
+            ].drop_duplicates()
+            recommendation = recommend_configuration(
+                DATASET_FEATURES,
+                new_dataset_candidates,
                 model_path,
             )
 
-            self.assertEqual(len(predictions), 3)
-            self.assertEqual(metrics.loc[0, "evaluation_dataset"], "ALL")
-            self.assertIn("selected_learning_rate", predictions.columns)
-            self.assertIn("selected_batch_size", predictions.columns)
-            self.assertIn("selected_fscore", predictions.columns)
-            self.assertIn("oracle_epochs", predictions.columns)
+            self.assertEqual(len(candidate_predictions), len(source_rows))
+            self.assertEqual(len(recommendations), 3)
+            self.assertEqual(metrics.iloc[-1]["evaluation_dataset"], "ALL")
+            self.assertIn("recommended_learning_rate", recommendations.columns)
+            self.assertIn("recommended_batch_size", recommendations.columns)
+            self.assertIn("recommended_fscore", recommendations.columns)
+            self.assertIn("oracle_model", recommendations.columns)
             self.assertTrue(model_path.is_file())
-            self.assertTrue(np.isfinite(predicted_parameters))
-            self.assertGreater(predicted_parameters, 0)
+            self.assertIn("model", recommendation)
+            self.assertIn("predicted_val_loss", recommendation)
+            self.assertTrue(np.isfinite(recommendation["predicted_val_loss"]))
 
 
 if __name__ == "__main__":

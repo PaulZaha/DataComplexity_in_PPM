@@ -53,23 +53,35 @@ python main.py
 ```
 
 The default configuration trains seven Transformer sizes, from
-`transformerxtiny` through `transformer`, for every configured learning-rate
-and batch-size combination. Once training is complete, the pipeline chooses
-each dataset's ideal size by minimum validation loss, breaking ties in favor
-of fewer parameters. With at least three datasets, it automatically evaluates
-a complexity-based parameter-count meta-model using leave-one-dataset-out
-cross-validation. Targets, predictions, metrics, and the final fitted model
-are saved under `meta_model/outputs/model_size_prediction/`.
+`transformerxtiny` through `transformer`, plus four sizes each of LSTM and RNN,
+for every configured learning-rate and batch-size combination. Once training
+is complete, the pipeline chooses each dataset's ideal model by minimum
+validation loss, breaking ties in favor of fewer parameters. With at least two
+datasets, it automatically evaluates a complexity-based parameter-count
+meta-model using leave-one-dataset-out cross-validation. Targets, predictions,
+metrics, and the final fitted model are saved under
+`meta_model/outputs/model_size_prediction/`.
 
-The `models` list supports `lstm` and `rnn` (a simple RNN) alongside
-`transformer` and its variants. Both recurrent models use a masked activity
-embedding, 64 recurrent units, and predict the next activity.
-Their prefixes are right-padded for compatibility with GPU LSTM kernels.
+The default sweep includes LSTM and simple RNN variants with 16, 32, 64, and
+128 recurrent units. Their embedding and dense dimensions scale proportionally
+with the recurrent size; the 64-unit variants preserve the previous model
+dimensions. Recurrent prefixes are right-padded for compatibility with GPU
+LSTM kernels.
 
-GPU devices are detected automatically. Configurations run in parallel across
-available GPUs; dropout is disabled and training uses the complete traces.
-Before preparing data or training, `main.py` checks `results/results.csv` and
-skips configurations that already have a matching result row.
+The default sweep contains 15 model variants, three learning rates, and three
+batch sizes per dataset. GPU devices are detected automatically. Cases are
+shuffled into train/validation/test splits with a fixed seed before prefixes
+are generated; activity vocabularies are built from training cases only, and
+unseen validation/test activities map to `[UNK]`. The saved train-validation
+gap is evaluated on the same restored best-validation checkpoint.
+
+After training, the meta-model learns from every dataset/configuration row,
+predicts validation loss and train-validation gap, and recommends the
+configuration with the lowest predicted validation loss (breaking ties by
+fewer parameters). Leave-one-dataset-out evaluation compares the recommended
+configuration with the best measured configuration and a training-fold
+mean-performance configuration. `main.py` skips only configurations with a
+matching result row from the current preprocessing/training versions.
 
 ### 3. Analyze Results
 

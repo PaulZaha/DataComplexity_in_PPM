@@ -19,7 +19,7 @@ def raw_dataset_path(dataset: str) -> Path:
     )
 
 
-def preprocess(dataset: str, task: Task):
+def preprocess(dataset: str, task: Task, random_seed: int = 42):
     """
     Preprocess raw logs and create train/val/test split.
 
@@ -38,7 +38,11 @@ def preprocess(dataset: str, task: Task):
     )
 
     # Ensure prefix generation follows chronological event order.
-    data_processor.process_logs(task=task, sort_temporally=True)
+    data_processor.process_logs(
+        task=task,
+        sort_temporally=True,
+        random_seed=random_seed,
+    )
 
     end = time.time()
     print(f"Total processing time for {dataset}: {end - start:.2f}s")

@@ -13,10 +13,11 @@ from src.preprocessing.preprocessing import (
     raw_dataset_path,
 )
 from src.preprocessing.utils.constants import Task
+from src.preprocessing.utils.processor import PREPROCESSING_VERSION
 
 GLOBAL_RESULTS_CSV = "./results/results.csv"
 LEGACY_DEFAULT_EPOCHS = 100
-TRAINING_VERSION = "model_size_v1"
+TRAINING_VERSION = "run_configuration_meta_v2"
 REMOVED_RESULT_COLUMNS = [
     "output_suffix",
     "run",
@@ -39,6 +40,8 @@ REQUIRED_RESULT_COLUMNS = {
     "mean_trace_length",
     "trace_entropy",
     "variant_entropy",
+    "nr_prefix_target_pairs",
+    "conditional_next_activity_entropy",
     "train_validation_gap",
     "model_parameters",
     "val_loss",
@@ -141,6 +144,7 @@ def load_and_split_data(dataset_name):
         y_word_dict,
         len(x_word_dict),
         len(y_word_dict),
+        int(metadata["train_nr_cases"]),
     )
 
 
@@ -158,6 +162,7 @@ def _is_processed_dataset_current(dataset_name):
     if (
         metadata.get("source_file") != raw_path.name
         or metadata.get("source_mtime_ns") != raw_path.stat().st_mtime_ns
+        or metadata.get("preprocessing_version") != PREPROCESSING_VERSION
     ):
         return False
 
@@ -341,7 +346,10 @@ def _run_training_worker(job):
         learning_rate=combination["learning_rate"],
         batch_size=combination["batch_size"],
         artifact_dir=job["artifact_dir"],
-        parameters=job["parameters"],
+        parameters={
+            **job["parameters"],
+            "nr_train_cases": data[7],
+        },
     )
 
 
