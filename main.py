@@ -244,9 +244,15 @@ def _result_configuration_mask(results, combination):
 
 def _is_configuration_completed(combination):
     results = _read_results()
-    if results.empty:
-        return False
-    return _result_configuration_mask(results, combination).any()
+    if not results.empty and _result_configuration_mask(results, combination).any():
+        return True
+
+    result_path = os.path.join(_artifact_directory(combination), "results.csv")
+    if os.path.isfile(result_path):
+        _merge_worker_result(combination)
+        print(f"Recovered completed result: {result_path}")
+        return True
+    return False
 
 
 def _merge_worker_result(combination):
@@ -403,7 +409,6 @@ def _train_configurations_parallel(combinations):
     pending = list(combinations)
     free_slots = list(range(len(gpu_slots)))
     active = {}
-    completed = []
     failures = []
 
     while pending or active:
@@ -461,15 +466,12 @@ def _train_configurations_parallel(combinations):
                     f"exited with code {process.exitcode}"
                 )
                 continue
-            completed.append(combination)
+            _merge_worker_result(combination)
 
     if failures:
         raise RuntimeError(
             "One or more configuration workers failed: " + "; ".join(failures)
         )
-
-    for combination in completed:
-        _merge_worker_result(combination)
 
 
 def main():

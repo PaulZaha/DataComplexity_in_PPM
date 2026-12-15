@@ -82,6 +82,11 @@ fewer parameters). Leave-one-dataset-out evaluation compares the recommended
 configuration with the best measured configuration and a training-fold
 mean-performance configuration. `main.py` skips only configurations with a
 matching result row from the current preprocessing/training versions.
+If the central `results/results.csv` is missing a completed configuration,
+the pipeline also checks its individual `results/<dataset>/config_runs/`
+result file, validates it, and restores the row before skipping training.
+Newly completed worker results are merged immediately, so they are retained
+if a later worker fails.
 
 ### 3. Analyze Results
 
