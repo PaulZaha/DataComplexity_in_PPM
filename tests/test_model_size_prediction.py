@@ -131,6 +131,9 @@ class ConfigurationMetaModelTests(unittest.TestCase):
             recommendations = pd.read_csv(
                 output_path / "leave_one_dataset_out_recommendations.csv"
             )
+            ranking = pd.read_csv(
+                output_path / "leave_one_dataset_out_configuration_ranking.csv"
+            )
             metrics = pd.read_csv(
                 output_path / "leave_one_dataset_out_metrics.csv"
             )
@@ -157,6 +160,7 @@ class ConfigurationMetaModelTests(unittest.TestCase):
 
             self.assertEqual(len(candidate_predictions), len(source_rows))
             self.assertEqual(len(recommendations), 3)
+            self.assertEqual(len(ranking), len(source_rows))
             self.assertEqual(metrics.iloc[-1]["evaluation_dataset"], "ALL")
             self.assertIn("recommended_learning_rate", recommendations.columns)
             self.assertIn("recommended_batch_size", recommendations.columns)
@@ -183,6 +187,33 @@ class ConfigurationMetaModelTests(unittest.TestCase):
             self.assertIn("model_type", alpha_search.columns)
             self.assertIn("validation_loss_ridge_alpha", metrics.columns)
             self.assertIn("gap_ridge_alpha", metrics.columns)
+            self.assertIn("baseline_rank", recommendations.columns)
+            self.assertIn("is_baseline", ranking.columns)
+            for _, recommendation_row in recommendations.iterrows():
+                recommended = ranking.loc[
+                    ranking["dataset"].eq(recommendation_row["dataset"])
+                    & ranking["is_recommended"]
+                ]
+                self.assertEqual(len(recommended), 1)
+                self.assertEqual(
+                    int(recommended.iloc[0]["rank"]),
+                    int(recommendation_row["recommended_rank"]),
+                )
+                baseline = ranking.loc[
+                    ranking["dataset"].eq(recommendation_row["dataset"])
+                    & ranking["is_baseline"]
+                ]
+                self.assertEqual(len(baseline), 1)
+                self.assertEqual(
+                    int(baseline.iloc[0]["rank"]),
+                    int(recommendation_row["baseline_rank"]),
+                )
+            for _, dataset_ranking in ranking.groupby("dataset"):
+                self.assertEqual(
+                    dataset_ranking["rank"].tolist(),
+                    list(range(1, len(dataset_ranking) + 1)),
+                )
+                self.assertTrue(dataset_ranking["val_loss"].is_monotonic_increasing)
             self.assertIn("model", recommendation)
             self.assertIn("predicted_val_loss", recommendation)
             self.assertTrue(np.isfinite(recommendation["predicted_val_loss"]))

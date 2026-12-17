@@ -52,7 +52,11 @@ Artifacts are written to `meta_model/outputs/model_size_prediction/`:
 - `leave_one_dataset_out_candidate_predictions.csv`: out-of-fold predictions
   for every candidate configuration
 - `leave_one_dataset_out_recommendations.csv`: recommended model and
-  hyperparameters, measured outcomes, oracle, and baseline per held-out log
+  hyperparameters, measured outcomes, oracle, baseline, and the measured
+  ranks of both the recommendation and baseline among candidates per held-out log
+- `leave_one_dataset_out_configuration_ranking.csv`: per-dataset leaderboard
+  sorted by measured validation loss; includes measured and predicted ranks and
+  marks the meta-model recommendation and the baseline configuration
 - `leave_one_dataset_out_metrics.csv`: per-log and overall prediction and
   recommendation metrics
 - `meta_model_hyperparameter_search.csv`: inner-fold score for each tested

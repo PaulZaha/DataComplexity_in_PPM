@@ -252,6 +252,29 @@ def _recommendation_order(
     )
 
 
+def _rank_candidate_configurations(
+    frame: pd.DataFrame,
+    score_column: str,
+    rank_column: str,
+) -> pd.DataFrame:
+    ranked = frame.sort_values(
+        [
+            "dataset",
+            score_column,
+            "model_parameters",
+            "model",
+            "learning_rate",
+            "batch_size",
+            "epochs",
+        ],
+        kind="mergesort",
+    ).copy()
+    ranked[rank_column] = (
+        ranked.groupby("dataset", sort=False).cumcount() + 1
+    )
+    return ranked
+
+
 def _best_mean_configuration(training_rows: pd.DataFrame) -> pd.Series:
     mean_scores = training_rows.groupby(
         CONFIGURATION_KEY_COLUMNS,
@@ -605,8 +628,72 @@ def run_model_size_pipeline(
         ignore_index=True,
     )
     recommendation_frame = pd.DataFrame(recommendation_rows)
+    leaderboard = _rank_candidate_configurations(
+        candidate_prediction_frame,
+        score_column="val_loss",
+        rank_column="rank",
+    )
+    predicted_ranks = _rank_candidate_configurations(
+        candidate_prediction_frame,
+        score_column="predicted_val_loss",
+        rank_column="predicted_rank",
+    )["predicted_rank"]
+    leaderboard["predicted_rank"] = predicted_ranks.reindex(leaderboard.index)
+    leaderboard["is_recommended"] = False
+    leaderboard["is_baseline"] = False
+    configuration_ranks = {
+        "recommended": [],
+        "baseline": [],
+    }
+    for _, recommendation in recommendation_frame.iterrows():
+        for prefix, marker_column in (
+            ("recommended", "is_recommended"),
+            ("baseline", "is_baseline"),
+        ):
+            matches = leaderboard["dataset"].eq(recommendation["dataset"])
+            for column in CONFIGURATION_KEY_COLUMNS:
+                matches &= leaderboard[column].eq(
+                    recommendation[f"{prefix}_{column}"]
+                )
+            matching_candidates = leaderboard.loc[matches]
+            if matching_candidates.empty:
+                raise ValueError(
+                    f"The {prefix} configuration is missing from the candidate "
+                    f"ranking for dataset {recommendation['dataset']}."
+                )
+            selected_candidate = matching_candidates.sort_values(
+                "rank",
+                kind="mergesort",
+            ).iloc[0]
+            configuration_ranks[prefix].append(int(selected_candidate["rank"]))
+            leaderboard.loc[selected_candidate.name, marker_column] = True
+    recommendation_frame["recommended_rank"] = configuration_ranks["recommended"]
+    recommendation_frame["baseline_rank"] = configuration_ranks["baseline"]
+
     candidate_prediction_frame.to_csv(
         output_path / "leave_one_dataset_out_candidate_predictions.csv",
+        index=False,
+    )
+    leaderboard_columns = [
+        "dataset",
+        "rank",
+        "predicted_rank",
+        "is_recommended",
+        "is_baseline",
+        *CONFIGURATION_KEY_COLUMNS,
+        "model_parameters",
+        "val_loss",
+        "predicted_val_loss",
+        "train_validation_gap",
+        "predicted_train_validation_gap",
+        *[
+            column
+            for column in OPTIONAL_RESULT_COLUMNS
+            if column in leaderboard.columns
+        ],
+    ]
+    leaderboard[leaderboard_columns].to_csv(
+        output_path / "leave_one_dataset_out_configuration_ranking.csv",
         index=False,
     )
     recommendation_frame.to_csv(
