@@ -33,9 +33,13 @@ validation loss across the training logs. At least two datasets are required.
 Ridge regularization strength (`alpha`) is selected from a logarithmic grid
 using an inner leave-one-dataset-out search within each outer training fold.
 The validation-loss model minimizes recommendation regret, while the
-train-validation-gap model minimizes mean absolute error. This keeps the outer
-held-out dataset out of hyperparameter selection. The final saved models use
-alphas selected by the same search across all available datasets.
+train-validation-gap model minimizes mean absolute error and also compares
+Ridge against a training-mean baseline. This keeps the outer held-out dataset
+out of hyperparameter selection and avoids forcing a complex predictor when
+the gap does not generalize across logs. Gap selection uses the one-standard-
+error rule to prefer the simpler predictor when its score is statistically
+indistinguishable from the best score. The final saved models use
+hyperparameters selected by the same search across all available datasets.
 
 Cases are shuffled into train/validation/test splits with a fixed seed before
 prefix generation. Activity vocabularies are built from the training cases

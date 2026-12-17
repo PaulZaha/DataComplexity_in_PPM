@@ -6,6 +6,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error
 from sklearn.pipeline import make_pipeline
@@ -199,7 +200,7 @@ def build_configuration_dataset(
     ).reset_index(drop=True)
 
 
-def _new_regressor(alpha: float = 1.0):
+def _new_regressor(alpha: float | None = 1.0):
     numeric_features = DATASET_FEATURE_COLUMNS + CONFIGURATION_NUMERIC_COLUMNS
     preprocessor = ColumnTransformer(
         transformers=[
@@ -211,7 +212,12 @@ def _new_regressor(alpha: float = 1.0):
             ),
         ]
     )
-    return make_pipeline(preprocessor, Ridge(alpha=alpha))
+    regressor = (
+        DummyRegressor(strategy="mean")
+        if alpha is None
+        else Ridge(alpha=alpha)
+    )
+    return make_pipeline(preprocessor, regressor)
 
 
 def _predict_configuration_metrics(
@@ -265,7 +271,12 @@ def _tune_ridge_alpha(
     training_rows: pd.DataFrame,
     target_column: str,
     objective: str,
-) -> tuple[float, dict[float, float]]:
+) -> tuple[
+    float | None,
+    dict[float | None, float],
+    dict[float | None, float],
+    float | None,
+]:
     expected_objective = {
         "val_loss": "recommendation_regret",
         "train_validation_gap": "mae",
@@ -282,7 +293,11 @@ def _tune_ridge_alpha(
     if len(datasets) < 2:
         raise ValueError("Alpha tuning requires at least two training datasets.")
 
-    fold_scores = {alpha: [] for alpha in RIDGE_ALPHA_CANDIDATES}
+    candidates: list[float | None] = list(RIDGE_ALPHA_CANDIDATES)
+    if target_column == "train_validation_gap":
+        candidates.insert(0, None)
+
+    fold_scores = {alpha: [] for alpha in candidates}
     for evaluation_dataset in datasets:
         inner_training_rows = training_rows.loc[
             training_rows["dataset"] != evaluation_dataset
@@ -293,7 +308,7 @@ def _tune_ridge_alpha(
         training_features = _configuration_features(inner_training_rows)
         test_features = _configuration_features(inner_test_rows)
 
-        for alpha in RIDGE_ALPHA_CANDIDATES:
+        for alpha in candidates:
             model = _new_regressor(alpha)
             model.fit(training_features, inner_training_rows[target_column])
             predictions = model.predict(test_features)
@@ -323,8 +338,38 @@ def _tune_ridge_alpha(
         alpha: float(np.mean(alpha_scores))
         for alpha, alpha_scores in fold_scores.items()
     }
-    selected_alpha = min(scores, key=lambda alpha: (scores[alpha], alpha))
-    return selected_alpha, scores
+    standard_errors = {
+        alpha: float(
+            np.std(alpha_scores, ddof=1) / np.sqrt(len(alpha_scores))
+        )
+        if len(alpha_scores) > 1
+        else 0.0
+        for alpha, alpha_scores in fold_scores.items()
+    }
+    best_alpha = min(
+        scores,
+        key=lambda alpha: (
+            scores[alpha],
+            alpha is not None,
+            0.0 if alpha is None else alpha,
+        ),
+    )
+    selection_threshold = None
+    selected_alpha = best_alpha
+    if objective == "mae":
+        selection_threshold = (
+            scores[best_alpha] + standard_errors[best_alpha]
+        )
+        eligible_alphas = [
+            alpha
+            for alpha, score in scores.items()
+            if score <= selection_threshold
+        ]
+        selected_alpha = max(
+            eligible_alphas,
+            key=lambda alpha: float("inf") if alpha is None else alpha,
+        )
+    return selected_alpha, scores, standard_errors, selection_threshold
 
 
 def _record_alpha_search(
@@ -332,16 +377,21 @@ def _record_alpha_search(
     evaluation_dataset: str,
     target_column: str,
     objective: str,
-    selected_alpha: float,
-    scores: dict[float, float],
+    selected_alpha: float | None,
+    scores: dict[float | None, float],
+    standard_errors: dict[float | None, float],
+    selection_threshold: float | None,
 ) -> None:
     for alpha, score in scores.items():
         search_rows.append({
             "evaluation_dataset": evaluation_dataset,
             "target": target_column,
             "objective": objective,
+            "model_type": "mean_baseline" if alpha is None else "ridge",
             "alpha": alpha,
             "mean_inner_score": score,
+            "inner_score_standard_error": standard_errors[alpha],
+            "selection_threshold": selection_threshold,
             "selected": alpha == selected_alpha,
         })
 
@@ -400,12 +450,22 @@ def run_model_size_pipeline(
         test_rows = configurations.loc[
             configurations["dataset"] == evaluation_dataset
         ].copy()
-        validation_loss_alpha, validation_loss_alpha_scores = _tune_ridge_alpha(
+        (
+            validation_loss_alpha,
+            validation_loss_alpha_scores,
+            validation_loss_alpha_errors,
+            validation_loss_selection_threshold,
+        ) = _tune_ridge_alpha(
             training_rows,
             target_column="val_loss",
             objective="recommendation_regret",
         )
-        gap_alpha, gap_alpha_scores = _tune_ridge_alpha(
+        (
+            gap_alpha,
+            gap_alpha_scores,
+            gap_alpha_errors,
+            gap_selection_threshold,
+        ) = _tune_ridge_alpha(
             training_rows,
             target_column="train_validation_gap",
             objective="mae",
@@ -417,6 +477,8 @@ def run_model_size_pipeline(
             "recommendation_regret",
             validation_loss_alpha,
             validation_loss_alpha_scores,
+            validation_loss_alpha_errors,
+            validation_loss_selection_threshold,
         )
         _record_alpha_search(
             alpha_search_rows,
@@ -425,6 +487,8 @@ def run_model_size_pipeline(
             "mae",
             gap_alpha,
             gap_alpha_scores,
+            gap_alpha_errors,
+            gap_selection_threshold,
         )
 
         validation_loss_model = _new_regressor(validation_loss_alpha)
@@ -437,6 +501,9 @@ def run_model_size_pipeline(
             validation_loss_model,
             gap_model,
             test_rows,
+        )
+        candidate_predictions["gap_model_type"] = (
+            "mean_baseline" if gap_alpha is None else "ridge"
         )
         all_candidate_predictions.append(candidate_predictions)
         recommended = _recommendation_order(
@@ -524,6 +591,7 @@ def run_model_size_pipeline(
             ),
             "validation_loss_ridge_alpha": validation_loss_alpha,
             "gap_ridge_alpha": gap_alpha,
+            "gap_model_type": "mean_baseline" if gap_alpha is None else "ridge",
             "validation_loss_tuning_score": validation_loss_alpha_scores[
                 validation_loss_alpha
             ],
@@ -575,14 +643,22 @@ def run_model_size_pipeline(
             recommendation_frame["oracle_model_parameters"].mean()
         ),
     }
-    final_validation_loss_alpha, final_validation_loss_alpha_scores = (
-        _tune_ridge_alpha(
-            configurations,
-            target_column="val_loss",
-            objective="recommendation_regret",
-        )
+    (
+        final_validation_loss_alpha,
+        final_validation_loss_alpha_scores,
+        final_validation_loss_alpha_errors,
+        final_validation_loss_selection_threshold,
+    ) = _tune_ridge_alpha(
+        configurations,
+        target_column="val_loss",
+        objective="recommendation_regret",
     )
-    final_gap_alpha, final_gap_alpha_scores = _tune_ridge_alpha(
+    (
+        final_gap_alpha,
+        final_gap_alpha_scores,
+        final_gap_alpha_errors,
+        final_gap_selection_threshold,
+    ) = _tune_ridge_alpha(
         configurations,
         target_column="train_validation_gap",
         objective="mae",
@@ -594,6 +670,8 @@ def run_model_size_pipeline(
         "recommendation_regret",
         final_validation_loss_alpha,
         final_validation_loss_alpha_scores,
+        final_validation_loss_alpha_errors,
+        final_validation_loss_selection_threshold,
     )
     _record_alpha_search(
         alpha_search_rows,
@@ -602,6 +680,8 @@ def run_model_size_pipeline(
         "mae",
         final_gap_alpha,
         final_gap_alpha_scores,
+        final_gap_alpha_errors,
+        final_gap_selection_threshold,
     )
     pd.DataFrame(alpha_search_rows).to_csv(
         output_path / "meta_model_hyperparameter_search.csv",
@@ -610,6 +690,9 @@ def run_model_size_pipeline(
 
     overall_metrics["validation_loss_ridge_alpha"] = final_validation_loss_alpha
     overall_metrics["gap_ridge_alpha"] = final_gap_alpha
+    overall_metrics["gap_model_type"] = (
+        "mean_baseline" if final_gap_alpha is None else "ridge"
+    )
     overall_metrics["validation_loss_tuning_score"] = (
         final_validation_loss_alpha_scores[final_validation_loss_alpha]
     )
@@ -635,6 +718,9 @@ def run_model_size_pipeline(
             "training_datasets": available_datasets,
             "validation_loss_ridge_alpha": final_validation_loss_alpha,
             "gap_ridge_alpha": final_gap_alpha,
+            "gap_model_type": (
+                "mean_baseline" if final_gap_alpha is None else "ridge"
+            ),
         },
         output_path / "configuration_meta_model.joblib",
     )

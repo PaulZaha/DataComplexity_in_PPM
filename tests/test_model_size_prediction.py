@@ -163,12 +163,24 @@ class ConfigurationMetaModelTests(unittest.TestCase):
             self.assertIn("recommended_fscore", recommendations.columns)
             self.assertIn("oracle_model", recommendations.columns)
             self.assertTrue(model_path.is_file())
-            self.assertEqual(len(alpha_search), (3 + 1) * 2 * 9)
+            self.assertEqual(len(alpha_search), (3 + 1) * (9 + 10))
             self.assertTrue(
                 alpha_search.groupby(
                     ["evaluation_dataset", "target"]
                 )["selected"].sum().eq(1).all()
             )
+            gap_search = alpha_search.loc[
+                alpha_search["target"] == "train_validation_gap"
+            ]
+            selected_gap = gap_search.loc[gap_search["selected"]]
+            self.assertTrue(selected_gap["selection_threshold"].notna().all())
+            self.assertTrue(
+                selected_gap["mean_inner_score"].le(
+                    selected_gap["selection_threshold"]
+                ).all()
+            )
+            self.assertIn("gap_model_type", candidate_predictions.columns)
+            self.assertIn("model_type", alpha_search.columns)
             self.assertIn("validation_loss_ridge_alpha", metrics.columns)
             self.assertIn("gap_ridge_alpha", metrics.columns)
             self.assertIn("model", recommendation)
