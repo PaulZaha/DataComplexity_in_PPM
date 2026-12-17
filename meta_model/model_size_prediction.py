@@ -44,6 +44,17 @@ CONFIGURATION_KEY_COLUMNS = [
     "epochs",
 ]
 TARGET_COLUMNS = ["val_loss", "train_validation_gap"]
+RIDGE_ALPHA_CANDIDATES = (
+    0.0001,
+    0.001,
+    0.01,
+    0.1,
+    1.0,
+    10.0,
+    100.0,
+    1000.0,
+    10000.0,
+)
 OPTIONAL_RESULT_COLUMNS = [
     "accuracy",
     "precision",
@@ -188,7 +199,7 @@ def build_configuration_dataset(
     ).reset_index(drop=True)
 
 
-def _new_regressor():
+def _new_regressor(alpha: float = 1.0):
     numeric_features = DATASET_FEATURE_COLUMNS + CONFIGURATION_NUMERIC_COLUMNS
     preprocessor = ColumnTransformer(
         transformers=[
@@ -200,7 +211,7 @@ def _new_regressor():
             ),
         ]
     )
-    return make_pipeline(preprocessor, Ridge(alpha=1.0))
+    return make_pipeline(preprocessor, Ridge(alpha=alpha))
 
 
 def _predict_configuration_metrics(
@@ -250,6 +261,91 @@ def _best_mean_configuration(training_rows: pd.DataFrame) -> pd.Series:
     ).iloc[0]
 
 
+def _tune_ridge_alpha(
+    training_rows: pd.DataFrame,
+    target_column: str,
+    objective: str,
+) -> tuple[float, dict[float, float]]:
+    expected_objective = {
+        "val_loss": "recommendation_regret",
+        "train_validation_gap": "mae",
+    }
+    if target_column not in expected_objective:
+        raise ValueError(f"Unsupported meta-model target: {target_column}")
+    if objective != expected_objective[target_column]:
+        raise ValueError(
+            f"Target {target_column} must be tuned with "
+            f"{expected_objective[target_column]}."
+        )
+
+    datasets = sorted(training_rows["dataset"].unique())
+    if len(datasets) < 2:
+        raise ValueError("Alpha tuning requires at least two training datasets.")
+
+    fold_scores = {alpha: [] for alpha in RIDGE_ALPHA_CANDIDATES}
+    for evaluation_dataset in datasets:
+        inner_training_rows = training_rows.loc[
+            training_rows["dataset"] != evaluation_dataset
+        ]
+        inner_test_rows = training_rows.loc[
+            training_rows["dataset"] == evaluation_dataset
+        ]
+        training_features = _configuration_features(inner_training_rows)
+        test_features = _configuration_features(inner_test_rows)
+
+        for alpha in RIDGE_ALPHA_CANDIDATES:
+            model = _new_regressor(alpha)
+            model.fit(training_features, inner_training_rows[target_column])
+            predictions = model.predict(test_features)
+
+            if objective == "recommendation_regret":
+                predicted_rows = inner_test_rows.copy()
+                predicted_rows["predicted_val_loss"] = np.maximum(0.0, predictions)
+                recommended = _recommendation_order(
+                    predicted_rows,
+                    "predicted_val_loss",
+                ).iloc[0]
+                oracle = _recommendation_order(
+                    inner_test_rows,
+                    "val_loss",
+                ).iloc[0]
+                score = float(recommended["val_loss"] - oracle["val_loss"])
+            else:
+                score = float(
+                    mean_absolute_error(
+                        inner_test_rows[target_column],
+                        predictions,
+                    )
+                )
+            fold_scores[alpha].append(score)
+
+    scores = {
+        alpha: float(np.mean(alpha_scores))
+        for alpha, alpha_scores in fold_scores.items()
+    }
+    selected_alpha = min(scores, key=lambda alpha: (scores[alpha], alpha))
+    return selected_alpha, scores
+
+
+def _record_alpha_search(
+    search_rows: list[dict],
+    evaluation_dataset: str,
+    target_column: str,
+    objective: str,
+    selected_alpha: float,
+    scores: dict[float, float],
+) -> None:
+    for alpha, score in scores.items():
+        search_rows.append({
+            "evaluation_dataset": evaluation_dataset,
+            "target": target_column,
+            "objective": objective,
+            "alpha": alpha,
+            "mean_inner_score": score,
+            "selected": alpha == selected_alpha,
+        })
+
+
 def _matching_configuration(
     candidates: pd.DataFrame,
     configuration: pd.Series,
@@ -295,6 +391,7 @@ def run_model_size_pipeline(
     all_candidate_predictions = []
     recommendation_rows = []
     fold_metric_rows = []
+    alpha_search_rows = []
 
     for evaluation_dataset in available_datasets:
         training_rows = configurations.loc[
@@ -303,8 +400,35 @@ def run_model_size_pipeline(
         test_rows = configurations.loc[
             configurations["dataset"] == evaluation_dataset
         ].copy()
-        validation_loss_model = _new_regressor()
-        gap_model = _new_regressor()
+        validation_loss_alpha, validation_loss_alpha_scores = _tune_ridge_alpha(
+            training_rows,
+            target_column="val_loss",
+            objective="recommendation_regret",
+        )
+        gap_alpha, gap_alpha_scores = _tune_ridge_alpha(
+            training_rows,
+            target_column="train_validation_gap",
+            objective="mae",
+        )
+        _record_alpha_search(
+            alpha_search_rows,
+            evaluation_dataset,
+            "val_loss",
+            "recommendation_regret",
+            validation_loss_alpha,
+            validation_loss_alpha_scores,
+        )
+        _record_alpha_search(
+            alpha_search_rows,
+            evaluation_dataset,
+            "train_validation_gap",
+            "mae",
+            gap_alpha,
+            gap_alpha_scores,
+        )
+
+        validation_loss_model = _new_regressor(validation_loss_alpha)
+        gap_model = _new_regressor(gap_alpha)
         training_features = _configuration_features(training_rows)
         validation_loss_model.fit(training_features, training_rows["val_loss"])
         gap_model.fit(training_features, training_rows["train_validation_gap"])
@@ -398,6 +522,12 @@ def run_model_size_pipeline(
             "baseline_validation_loss_regret": float(
                 baseline["val_loss"] - oracle["val_loss"]
             ),
+            "validation_loss_ridge_alpha": validation_loss_alpha,
+            "gap_ridge_alpha": gap_alpha,
+            "validation_loss_tuning_score": validation_loss_alpha_scores[
+                validation_loss_alpha
+            ],
+            "gap_tuning_score": gap_alpha_scores[gap_alpha],
             "recommended_model_parameters": int(recommended["model_parameters"]),
             "oracle_model_parameters": int(oracle["model_parameters"]),
         })
@@ -445,14 +575,53 @@ def run_model_size_pipeline(
             recommendation_frame["oracle_model_parameters"].mean()
         ),
     }
+    final_validation_loss_alpha, final_validation_loss_alpha_scores = (
+        _tune_ridge_alpha(
+            configurations,
+            target_column="val_loss",
+            objective="recommendation_regret",
+        )
+    )
+    final_gap_alpha, final_gap_alpha_scores = _tune_ridge_alpha(
+        configurations,
+        target_column="train_validation_gap",
+        objective="mae",
+    )
+    _record_alpha_search(
+        alpha_search_rows,
+        "ALL",
+        "val_loss",
+        "recommendation_regret",
+        final_validation_loss_alpha,
+        final_validation_loss_alpha_scores,
+    )
+    _record_alpha_search(
+        alpha_search_rows,
+        "ALL",
+        "train_validation_gap",
+        "mae",
+        final_gap_alpha,
+        final_gap_alpha_scores,
+    )
+    pd.DataFrame(alpha_search_rows).to_csv(
+        output_path / "meta_model_hyperparameter_search.csv",
+        index=False,
+    )
+
+    overall_metrics["validation_loss_ridge_alpha"] = final_validation_loss_alpha
+    overall_metrics["gap_ridge_alpha"] = final_gap_alpha
+    overall_metrics["validation_loss_tuning_score"] = (
+        final_validation_loss_alpha_scores[final_validation_loss_alpha]
+    )
+    overall_metrics["gap_tuning_score"] = final_gap_alpha_scores[final_gap_alpha]
     metrics_frame = pd.DataFrame([*fold_metric_rows, overall_metrics])
     metrics_frame.to_csv(
         output_path / "leave_one_dataset_out_metrics.csv",
         index=False,
     )
 
-    final_validation_loss_model = _new_regressor()
-    final_gap_model = _new_regressor()
+    final_validation_loss_model = _new_regressor(final_validation_loss_alpha)
+    final_gap_model = _new_regressor(final_gap_alpha)
     all_features = _configuration_features(configurations)
     final_validation_loss_model.fit(all_features, configurations["val_loss"])
     final_gap_model.fit(all_features, configurations["train_validation_gap"])
@@ -464,6 +633,8 @@ def run_model_size_pipeline(
             "configuration_columns": MODEL_CONFIGURATION_COLUMNS,
             "training_version": training_version,
             "training_datasets": available_datasets,
+            "validation_loss_ridge_alpha": final_validation_loss_alpha,
+            "gap_ridge_alpha": final_gap_alpha,
         },
         output_path / "configuration_meta_model.joblib",
     )

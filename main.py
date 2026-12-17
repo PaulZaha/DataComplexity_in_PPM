@@ -1,3 +1,4 @@
+import argparse
 import json
 import multiprocessing as mp
 import os
@@ -474,7 +475,33 @@ def _train_configurations_parallel(combinations):
         )
 
 
-def main():
+def _run_meta_model(datasets=None, models=None):
+    from meta_model.model_size_prediction import run_model_size_pipeline
+
+    run_model_size_pipeline(
+        results_csv=GLOBAL_RESULTS_CSV,
+        datasets=datasets,
+        models=models,
+        training_version=TRAINING_VERSION,
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Train models and run meta-analysis.")
+    parser.add_argument(
+        "--metaonly",
+        "--meta-only",
+        dest="meta_only",
+        action="store_true",
+        help="Run the meta-model analysis using existing results/results.csv only.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.meta_only:
+        print("Running meta-model analysis only; skipping preprocessing and training.")
+        _run_meta_model()
+        return
+
     combinations = read_config()
     datasets = list(dict.fromkeys(item["dataset"] for item in combinations))
     print(f"Discovered XES event logs: {datasets}")
@@ -500,13 +527,9 @@ def main():
     _train_configurations_parallel(pending)
 
     print("\nPredicting ideal model sizes and evaluating the meta-model...")
-    from meta_model.model_size_prediction import run_model_size_pipeline
-
-    run_model_size_pipeline(
-        results_csv=GLOBAL_RESULTS_CSV,
+    _run_meta_model(
         datasets=datasets,
         models=list(dict.fromkeys(item["model"] for item in combinations)),
-        training_version=TRAINING_VERSION,
     )
 
 

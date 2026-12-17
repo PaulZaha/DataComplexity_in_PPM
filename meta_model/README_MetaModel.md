@@ -8,6 +8,15 @@ From the repository root, run:
 uv run main.py
 ```
 
+To rerun only the meta-model analysis using the existing
+`results/results.csv`, without preprocessing or training the process models:
+
+```bash
+uv run main.py --metaonly
+```
+
+The `--meta-only` spelling is also accepted.
+
 The default `training_config.json` sweeps seven Transformer sizes plus four
 LSTM and four RNN sizes, learning rates, and batch sizes for each dataset.
 Each measured dataset/configuration pair is a separate meta-model training
@@ -20,6 +29,13 @@ held-out log and recommends the one with the lowest predicted validation loss;
 ties go to the smaller model. The recommendation is compared with the best
 measured configuration (oracle) and the configuration with the best mean
 validation loss across the training logs. At least two datasets are required.
+
+Ridge regularization strength (`alpha`) is selected from a logarithmic grid
+using an inner leave-one-dataset-out search within each outer training fold.
+The validation-loss model minimizes recommendation regret, while the
+train-validation-gap model minimizes mean absolute error. This keeps the outer
+held-out dataset out of hyperparameter selection. The final saved models use
+alphas selected by the same search across all available datasets.
 
 Cases are shuffled into train/validation/test splits with a fixed seed before
 prefix generation. Activity vocabularies are built from the training cases
@@ -35,6 +51,8 @@ Artifacts are written to `meta_model/outputs/model_size_prediction/`:
   hyperparameters, measured outcomes, oracle, and baseline per held-out log
 - `leave_one_dataset_out_metrics.csv`: per-log and overall prediction and
   recommendation metrics
+- `meta_model_hyperparameter_search.csv`: inner-fold score for each tested
+  Ridge alpha and the selected alpha
 - `configuration_meta_model.joblib`: final models fitted on all measured
   configurations
 

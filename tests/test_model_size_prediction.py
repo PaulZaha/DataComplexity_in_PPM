@@ -134,6 +134,9 @@ class ConfigurationMetaModelTests(unittest.TestCase):
             metrics = pd.read_csv(
                 output_path / "leave_one_dataset_out_metrics.csv"
             )
+            alpha_search = pd.read_csv(
+                output_path / "meta_model_hyperparameter_search.csv"
+            )
             model_path = output_path / "configuration_meta_model.joblib"
 
             new_dataset_candidates = source_rows.loc[
@@ -160,6 +163,14 @@ class ConfigurationMetaModelTests(unittest.TestCase):
             self.assertIn("recommended_fscore", recommendations.columns)
             self.assertIn("oracle_model", recommendations.columns)
             self.assertTrue(model_path.is_file())
+            self.assertEqual(len(alpha_search), (3 + 1) * 2 * 9)
+            self.assertTrue(
+                alpha_search.groupby(
+                    ["evaluation_dataset", "target"]
+                )["selected"].sum().eq(1).all()
+            )
+            self.assertIn("validation_loss_ridge_alpha", metrics.columns)
+            self.assertIn("gap_ridge_alpha", metrics.columns)
             self.assertIn("model", recommendation)
             self.assertIn("predicted_val_loss", recommendation)
             self.assertTrue(np.isfinite(recommendation["predicted_val_loss"]))
